@@ -493,16 +493,20 @@ const _tokenOwner = {}; // cache token -> { email, ts }
 // lista vazia; (3) só token INVÁLIDO (401/403 do Supabase) é tratado como sem login.
 const _tokenPedindo = {};
 class _AuthIndisponivel extends Error { constructor(m) { super(m || 'login indisponível'); this.authIndisponivel = true; } }
+// (v468) "Authorization: Bearer …" também é usado pelas INTEGRAÇÕES (n8n, planilhas) com o token de integração, que
+// não é sessão de login. Só tem o formato de sessão do login o que vem em três pedaços separados por ponto (eyJ….….…).
+const _pareceSessao = tok => /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(String(tok || ''));
 async function resolveOwner(req) {
   const a = req.headers.authorization || '';
   const tok = a.startsWith('Bearer ') ? a.slice(7) : null;
   if (!tok || !SUPABASE_URL) return null;
   const c = _tokenOwner[tok];
-  if (c && Date.now() - c.ts < 300000) { req._usuario = c.bruto || c.email; return _contaDoLogin(c.bruto, c.email); }
+  if (c && Date.now() - c.ts < 300000) { req._usuario = c.bruto || c.email; if (!c.bruto && !c.email && _pareceSessao(tok)) req._tokenRecusado = true; return _contaDoLogin(c.bruto, c.email); }
   if (!_tokenPedindo[tok]) _tokenPedindo[tok] = _resolveOwnerNoSupabase(tok).finally(() => { delete _tokenPedindo[tok]; });
   try {
     const r = await _tokenPedindo[tok];
-    req._usuario = r.bruto; return _contaDoLogin(r.bruto, r.email);
+    req._usuario = r.bruto; if (!r.bruto && !r.email && _pareceSessao(tok)) req._tokenRecusado = true; // (v468) a sessão apresentada foi RECUSADA pelo login (vencida/inválida)
+    return _contaDoLogin(r.bruto, r.email);
   } catch (e) {
     if (c) { req._usuario = c.bruto || c.email; return _contaDoLogin(c.bruto, c.email); } // cache velho vale mais que "sem login" numa falha passageira
     throw e;
@@ -584,6 +588,14 @@ app.use(async (req, res, next) => {
       }
     }
   }
+  // 🔑 (v468) SESSÃO VENCIDA NÃO É "CONTA VAZIA" EM NENHUMA TELA — ela (30/11) escolheu fechar o que sobrou do
+  // "Nenhuma conversa" do vendedor: tarefas, contas, etapas, respostas rápidas… ainda respondiam LISTA VAZIA com 200
+  // quando o pedido chegava com a sessão vencida (o navegador voltando de um tempo parado). Quem APRESENTOU uma sessão
+  // e ela foi recusada pelo login recebe 401 "sem login" em qualquer rota (menos as públicas): a tela renova a sessão e
+  // repete o pedido sozinha, em vez de desenhar uma tela vazia. Pedido sem sessão nenhuma (imagens, webhooks,
+  // integrações) segue como antes.
+  if (!req.owner && req._tokenRecusado && req.method !== 'OPTIONS' && !_PORTARIA_LIVRE.has(req.path))
+    return res.status(401).json({ error: 'Sessão vencida — entrando de novo…', sem_login: true });
   next();
 });
 
@@ -661,7 +673,7 @@ process.on('uncaughtException', (e) => console.error('Erro não tratado:', (e &&
 function _decSeguro(v) { try { return decodeURIComponent(String(v == null ? '' : v)); } catch (_) { return String(v == null ? '' : v); } }
 function _exigeLogin(req, res) {
   if (req.owner) return true;
-  res.status(401).json({ error: 'Faça login no CRM' });
+  res.status(401).json({ error: 'Faça login no CRM', sem_login: true }); // (v468) sem_login = barrado na porta, nada foi feito (a tela pode repetir depois de renovar a sessão)
   return false;
 }
 app.get("/", (req, res) => res.send("FILAZ Backend funcionando!"));
@@ -699,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 467;
+const SERVER_VER = 468;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
