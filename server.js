@@ -6,7 +6,40 @@ const cors = require("cors");
 const app = express();
 app.set('trust proxy', true); // Railway fica atrás de proxy: req.ip = IP real
 app.use(express.json({ limit: '30mb', verify: (req, _res, buf) => { req.rawBody = buf; } })); // rawBody = assinatura do webhook da Meta
-app.use(cors({ exposedHeaders: ['X-Vetra-Poll', 'X-Vetra-Banco'] })); // o app lê o ritmo pedido pelo medidor do banco
+app.use(cors({ exposedHeaders: ['X-Vetra-Poll', 'X-Vetra-Banco', 'X-Lista-V'] })); // o app lê o ritmo pedido pelo medidor do banco (e, v467, o carimbo da lista de conversas)
+// 🗜️ (v467) RESPOSTAS GRANDES VÃO COMPRIMIDAS — ela (30/11): "O FILAZ no celular está muito lento com muitas travas".
+// Medido na conta dela: a lista de conversas tem 3.514 linhas = 1,77 MB de texto, pedida a cada 3 s por aparelho, e o
+// servidor mandava tudo SEM comprimir (no 4G isso ocupa a rede do celular o tempo todo). Agora todo JSON acima de
+// 16 KB sai em gzip para quem aceita (todo navegador aceita; o texto de lista encolhe para ~1/8). Quem não pede gzip
+// (integrações, bancadas) recebe igual a antes.
+const zlib = require('zlib');
+const JSON_ZIP_MIN = parseInt(process.env.JSON_ZIP_MIN || '16000', 10);
+const _aceitaGzip = (req) => /\bgzip\b/i.test(String((req.headers && req.headers['accept-encoding']) || ''));
+function _mandaJsonTexto(req, res, txt) {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (txt.length < JSON_ZIP_MIN || !_aceitaGzip(req) || res.getHeader('Content-Encoding')) return res.end(txt);
+  zlib.gzip(Buffer.from(txt, 'utf8'), { level: 4 }, (e, buf) => {
+    try {
+      if (res.headersSent || res.writableEnded) return;
+      if (e || !buf) return res.end(txt);
+      res.setHeader('Content-Encoding', 'gzip'); res.setHeader('Vary', 'Accept-Encoding');
+      res.end(buf);
+    } catch (_) { try { res.end(); } catch (__) {} }
+  });
+  return res;
+}
+app.use((req, res, next) => {
+  const json0 = res.json.bind(res);
+  res.json = (corpo) => {
+    try {
+      if (res.headersSent || !_aceitaGzip(req)) return json0(corpo);
+      const txt = JSON.stringify(corpo);
+      if (typeof txt !== 'string' || txt.length < JSON_ZIP_MIN) return json0(corpo);
+      return _mandaJsonTexto(req, res, txt);
+    } catch (_) { return json0(corpo); }
+  };
+  next();
+});
 
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -666,7 +699,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 466;
+const SERVER_VER = 467;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -6440,6 +6473,7 @@ app.post("/notes", async (req, res) => {
 const _curaFeitaEm = new Map(); // conversa → última vez que a cura retroativa rodou
 app.get("/messages/:phone", async (req, res) => {
   if (!supabase) return res.json([]);
+  if (!req.owner) return res.status(401).json({ error: 'Faça login no CRM', sem_login: true }); // (v467) sem login não é "conversa sem mensagens"
   // Só as mais recentes (?limite=300): conversa comprida vinha INTEIRA (milhares
   // de linhas) e a abertura no celular demorava. As antigas entram por "Ver as
   // mensagens mais antigas" (o app pede sem limite). O cabeçalho X-Mais-Antigas
@@ -7271,6 +7305,12 @@ app.post('/pipeline/stages/recover', async (req, res) => {
 const CONTATOS_PAGINA = 1000, CONTATOS_TETO = Math.max(1000, Number(process.env.CONTATOS_TETO) || 5000);
 app.get("/contacts", async (req, res) => {
   if (!supabase) return res.json([]);
+  // 🔑 (v467) SEM LOGIN NÃO É "LISTA VAZIA" — ela (30/11, print do login de um vendedor, de novo com "Nenhuma conversa por
+  // aqui" e a conversa aberta em branco): "saiu o erro mais rápido, mas não deveria aparecer". Quando o navegador volta
+  // de um tempo parado, a sessão está vencida por alguns instantes (ou o pedido sai sem ela): o servidor respondia a
+  // esse pedido com uma lista VAZIA e status 200, e a tela mostrava "Nenhuma conversa" / conversa sem mensagens. Agora
+  // responde 401 "sem login": a tela mantém o que já estava mostrando e renova a sessão.
+  if (!req.owner) return res.status(401).json({ error: 'Faça login no CRM', sem_login: true });
   const { account_id, with_messages } = req.query;
   // Tenta incluir created_at; se a coluna ainda não existir no banco, cai para a
   // seleção sem ela (não quebra o carregamento dos leads/conversas)
@@ -7332,7 +7372,16 @@ app.get("/contacts", async (req, res) => {
     const resp = _responsaveis(req.owner);
     if (Object.keys(resp).length && Array.isArray(r)) r = r.map(c => (c && resp[String(c.phone)]) ? Object.assign({}, c, { responsavel: resp[String(c.phone)] }) : c);
   } catch (_) {}
-  res.json(r);
+  // 🏷️ (v467) "NADA MUDOU": a lista vai com um carimbo (X-Lista-V); o app manda o carimbo que já tem (?se=) e, se a
+  // lista é a mesma, a resposta é só {igual:true} — o celular não baixa nem relê 1,77 MB a cada 3 s para descobrir que
+  // está tudo igual. App antigo não manda ?se= e recebe a lista como sempre.
+  let txt = null;
+  try { txt = JSON.stringify(r); } catch (_) { txt = null; }
+  if (typeof txt !== 'string' || !Array.isArray(r)) return res.json(r);
+  const carimbo = require('crypto').createHash('md5').update(txt).digest('hex').slice(0, 16);
+  res.setHeader('X-Lista-V', carimbo);
+  if (req.query.se && String(req.query.se) === carimbo) return res.json({ igual: true, v: carimbo });
+  _mandaJsonTexto(req, res, txt);
 });
 // ═══════════════ 👤 RESPONSÁVEL PELA CONVERSA (passar para alguém da equipe) ═══════════════
 // Mapa telefone → e-mail em settings responsaveis::dono (sem coluna nova no banco).
