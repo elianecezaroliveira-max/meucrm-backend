@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 468;
+const SERVER_VER = 469;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2816,7 +2816,11 @@ app.post('/pc/espelho', async (req, res) => {
     const nome = String(b.nome || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (!nome) return res.status(400).json({ error: 'sem o nome da conversa' });
     const dig = String(b.fone || '').replace(/\D/g, '');
-    let phone = dig.length >= 10 ? await resolveExistingPhone(dig, owner) : _pcFoneInterno(owner, nome);
+    // (v469) conversa SEM número na tela: se ela já foi JUNTADA a um lead (ou o espelho já ligou esse nome a um
+    // telefone), vai para a conversa do lead; senão, o número interno de sempre. A chave de cada mensagem continua
+    // sendo calculada pelo número interno — assim o que já tinha entrado não entra de novo depois de juntar.
+    let phone = dig.length >= 10 ? await resolveExistingPhone(dig, owner) : await _pcFoneDoNome(owner, nome);
+    const baseK = dig.length >= 10 ? phone : _pcFoneInterno(owner, nome);
     const conta = await _pcConta(owner, true);
     const sha = (t) => require('crypto').createHash('sha1').update(t).digest('hex').slice(0, 28);
     const msgs = [].concat(b.mensagens || []).slice(-80).map(m => {
@@ -2826,7 +2830,7 @@ app.post('/pc/espelho', async (req, res) => {
       if (_PC_RX_BARRA.test(texto)) return null; // (v461) leitura com a barra de reações aberta (assistente antigo): não entra — a leitura limpa vem em seguida
       // (v462) resposta a uma mensagem: o assistente 2.14 manda a citação (cit = o texto citado; citou = de quem era)
       const cit = String((m && m.cit) || '').replace(/\s+/g, ' ').trim().slice(0, 500);
-      return { wamid: 'pc:' + sha(owner + '|' + phone + '|' + String(m.k)), direction: m.quem === 'eu' ? 'outbound' : 'inbound', content: texto, ts: ts.toISOString(), st: m.st === 'lida' ? 'read' : m.st === 'entregue' ? 'delivered' : 'sent', cit, citDir: cit ? (m.citou === 'eu' ? 'outbound' : 'inbound') : null };
+      return { wamid: 'pc:' + sha(owner + '|' + baseK + '|' + String(m.k)), direction: m.quem === 'eu' ? 'outbound' : 'inbound', content: texto, ts: ts.toISOString(), st: m.st === 'lida' ? 'read' : m.st === 'entregue' ? 'delivered' : 'sent', cit, citDir: cit ? (m.citou === 'eu' ? 'outbound' : 'inbound') : null };
     }).filter(Boolean);
     await _pcNomeGuarda(owner, phone, nome);
     if (!msgs.length) return res.json({ ok: true, phone, novos: 0 });
@@ -2838,6 +2842,9 @@ app.post('/pc/espelho', async (req, res) => {
       if (phone !== interno) {
         const { data: resto } = await supabase.from('messages').select('id').eq('owner', owner).eq('phone', interno).limit(1);
         if (!resto || !resto.length) await supabase.from('contacts').delete().eq('owner', owner).eq('phone', interno).eq('account_id', conta);
+        // (v469) a conversa sem número tinha mensagens e agora o telefone é conhecido (ela confirmou no assistente que é o
+        // lead que já está no FILAZ): as mensagens passam para a conversa do lead e a separada some — um chat só
+        else if (dig.length >= 10) await _pcJunta(owner, interno, phone, nome, msgs);
       }
     } catch (_) {}
     const { data: ja } = await supabase.from('messages').select('wamid, status, quoted_content').eq('owner', owner).in('wamid', msgs.map(m => m.wamid));
@@ -3017,6 +3024,92 @@ async function _pcLimpaAvisos(owner, fones) {
     try { await supabase.from('messages').delete().eq('owner', owner).eq('phone', f).like('wamid', 'pcav:%'); } catch (_) {}
   }
 }
+// 🔗 (v469) JUNTAR A CONVERSA DO PC "SEM NÚMERO" COM O LEAD QUE JÁ ESTÁ NO FILAZ — ela (30/11): "Quando um cliente já
+// está no FILAZ e ele aparece pelo PC, eu quero que o nome que estava no FILAZ não seja alterado" / "Não tem como você
+// unificar em um só chat o lead que tem o mesmo número? Pois eu tenho dois chats do mesmo cliente, um pelo PC e outro
+// pelo API". Na conta dela não havia número repetido: eram 36 conversas do WhatsApp do PC SEM NÚMERO — contato salvo na
+// agenda aparece no WhatsApp do PC só pelo nome ("Fulana de Tal SIAPE"), o FILAZ não tem como saber o telefone e cria
+// uma conversa à parte (número interno 0000…), ao lado da conversa do mesmo cliente pela API ("Fulana").
+//   _pcJunta(dono, de=número interno, para=telefone do lead): as mensagens passam para a conversa do lead (o que já
+//   está lá, vindo do PC, não repete), a conversa separada some e — a regra dela — O LEAD NÃO MUDA: nome, etapa e
+//   número de envio ficam como estavam no FILAZ; etiquetas e anotações da conversa do PC são somadas. Dali em diante o
+//   que vier do WhatsApp do PC com aquele nome (espelho e avisos) cai na conversa do lead.
+const _ehFonePcInterno = f => /^0000\d{12}$/.test(String(f || ''));
+async function _pcJunta(owner, de, para, nomePC, chegando) {
+  if (!supabase || !owner) return { ok: false, erro: 'sem banco' };
+  de = String(de || ''); para = String(para || '');
+  if (!_ehFonePcInterno(de)) return { ok: false, erro: 'Só dá para juntar uma conversa do WhatsApp do PC que entrou sem número.' };
+  if (!para || para === de || _ehFonePcInterno(para)) return { ok: false, erro: 'Escolha o lead (com telefone) que vai receber a conversa.' };
+  const { data: cPara, error: e1 } = await supabase.from('contacts').select('*').eq('owner', owner).eq('phone', para).maybeSingle();
+  if (e1) return { ok: false, erro: e1.message };
+  if (!cPara) return { ok: false, erro: 'Não achei esse lead no FILAZ.' };
+  const { data: cDe } = await supabase.from('contacts').select('*').eq('owner', owner).eq('phone', de).maybeSingle();
+  const ms = v => { const s = String(v || ''); const t = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : s + 'Z').getTime(); return isNaN(t) ? 0 : t; };
+  const chave = (direcao, quando, texto) => direcao + '|' + Math.floor(ms(quando) / 60000) + '|' + String(texto || '').replace(/\s+/g, '');
+  const daDe = [];
+  for (let p = 0; p < 5; p++) {
+    const { data, error } = await supabase.from('messages').select('id, content, direction, timestamp, wamid').eq('owner', owner).eq('phone', de).order('id', { ascending: true }).range(p * 1000, p * 1000 + 999);
+    if (error) return { ok: false, erro: error.message };
+    daDe.push(...(data || [])); if (!data || data.length < 1000) break;
+  }
+  const previas = daDe.filter(m => /^pcav:/.test(String(m.wamid || ''))); // prévia de aviso: a mensagem inteira vem pelo espelho
+  const reais = daDe.filter(m => !/^pcav:/.test(String(m.wamid || '')));
+  // o que já está na conversa do lead VINDO DO PC (ou está chegando agora pelo espelho) não entra duas vezes
+  const tem = new Set();
+  try {
+    const { data: doPara } = await supabase.from('messages').select('content, direction, timestamp, wamid').eq('owner', owner).eq('phone', para).like('wamid', 'pc%').order('id', { ascending: false }).limit(1000);
+    (doPara || []).forEach(m => tem.add(chave(m.direction, m.timestamp, m.content)));
+  } catch (_) {}
+  (chegando || []).forEach(m => tem.add(chave(m.direction, m.ts, m.content)));
+  const repetidas = reais.filter(m => tem.has(chave(m.direction, m.timestamp, m.content)));
+  const mover = reais.filter(m => !tem.has(chave(m.direction, m.timestamp, m.content)));
+  for (let i = 0; i < mover.length; i += 200) {
+    const { error } = await supabase.from('messages').update({ phone: para }).eq('owner', owner).in('id', mover.slice(i, i + 200).map(m => m.id));
+    if (error) return { ok: false, erro: error.message };
+  }
+  const fora = repetidas.concat(previas);
+  for (let i = 0; i < fora.length; i += 200) { try { await supabase.from('messages').delete().eq('owner', owner).in('id', fora.slice(i, i + 200).map(m => m.id)); } catch (_) {} }
+  try { await supabase.from('tasks').update({ phone: para }).eq('phone', de).eq('owner', owner); } catch (_) {}
+  // o lead que fica: NOME, etapa e número de envio NÃO mudam
+  const patch = {};
+  if (cDe) {
+    const tags = [...new Set([...(cPara.tags || []), ...(cDe.tags || [])])];
+    if (tags.length !== (cPara.tags || []).length) patch.tags = tags;
+    if (cDe.notes && String(cDe.notes).trim() && !String(cPara.notes || '').includes(String(cDe.notes).trim())) patch.notes = (cPara.notes ? cPara.notes + '\n\n' : '') + cDe.notes;
+    if ((cDe.unread_count || 0) > 0) { patch.unread_count = (cPara.unread_count || 0) + cDe.unread_count; patch.first_unread_at = ((cPara.unread_count || 0) > 0 && cPara.first_unread_at) ? cPara.first_unread_at : (cDe.first_unread_at || new Date().toISOString()); }
+  }
+  const ult = mover.reduce((a, m) => (!a || ms(m.timestamp) >= ms(a.timestamp)) ? m : a, null);
+  if (ult && ms(ult.timestamp) > ms(cPara.last_message_at)) {
+    const txt = String(ult.content || '');
+    Object.assign(patch, { last_message_at: ult.timestamp, last_message_preview: txt.length > 80 ? txt.substring(0, 80) + '…' : txt, last_message_direction: ult.direction, last_message_status: ult.direction === 'outbound' ? ((cDe && cDe.last_message_status) || 'sent') : null });
+  }
+  if (Object.keys(patch).length) {
+    const { error: pe } = await supabase.from('contacts').update(patch).eq('owner', owner).eq('phone', para);
+    if (pe) { delete patch.notes; delete patch.first_unread_at; delete patch.last_message_status; if (Object.keys(patch).length) { try { await supabase.from('contacts').update(patch).eq('owner', owner).eq('phone', para); } catch (_) {} } }
+  }
+  if (cDe) { const { error: de2 } = await supabase.from('contacts').delete().eq('owner', owner).eq('phone', de); if (de2) return { ok: false, erro: de2.message }; }
+  // dali em diante: o nome daquela conversa do WhatsApp do PC aponta para o telefone do lead
+  const m = await _pcNomesDe(owner); const nome = String(nomePC || m[de] || (cDe && cDe.name) || '').replace(/\s+/g, ' ').trim();
+  let mudou = false;
+  if (nome && m[para] !== nome) { m[para] = nome; mudou = true; }
+  if (m[de] !== undefined) { delete m[de]; mudou = true; }
+  if (mudou) { try { await supabase.from('settings').upsert({ key: _pcNomesK(owner), value: JSON.stringify(m), updated_at: new Date().toISOString() }, { onConflict: 'key' }); } catch (_) {} }
+  return { ok: true, phone: para, nome_lead: cPara.name || '', nome_pc: nome, movidas: mover.length, repetidas: repetidas.length };
+}
+// POST /pc/juntar { de: número interno (0000…), para: telefone do lead } — o botão "Juntar com um lead" do FILAZ
+app.post('/pc/juntar', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.status(500).json({ error: 'sem banco' });
+  try {
+    const b = req.body || {}; const dig = String(b.para || '').replace(/\D/g, '');
+    if (dig.length < 10 || _ehFonePcInterno(dig)) return res.status(400).json({ error: 'Escolha o lead (com telefone) que vai receber a conversa.' });
+    const para = await resolveExistingPhone(dig, req.owner);
+    const r = await _pcJunta(req.owner, String(b.de || ''), para);
+    if (!r.ok) return res.status(400).json({ error: r.erro });
+    try { _audita(req, 'Conversa do WhatsApp do PC juntada a um lead', (r.nome_pc || 'sem nome') + ' → ' + (r.nome_lead || para) + ' (' + r.movidas + ' mensagem(ns))'); } catch (_) {}
+    res.json(Object.assign({ success: true }, r));
+  } catch (e) { console.error('PC juntar:', e.message); res.status(500).json({ error: e.message }); }
+});
 app.post('/pc/avisos', async (req, res) => {
   if (!_exigeLogin(req, res)) return;
   if (!supabase) return res.status(500).json({ error: 'sem banco' });
