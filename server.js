@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 469;
+const SERVER_VER = 471;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2832,7 +2832,22 @@ app.post('/pc/espelho', async (req, res) => {
       const cit = String((m && m.cit) || '').replace(/\s+/g, ' ').trim().slice(0, 500);
       return { wamid: 'pc:' + sha(owner + '|' + baseK + '|' + String(m.k)), direction: m.quem === 'eu' ? 'outbound' : 'inbound', content: texto, ts: ts.toISOString(), st: m.st === 'lida' ? 'read' : m.st === 'entregue' ? 'delivered' : 'sent', cit, citDir: cit ? (m.citou === 'eu' ? 'outbound' : 'inbound') : null };
     }).filter(Boolean);
+    // 🔁 (v470) O TÍTULO DA CONVERSA MUDOU NO WHATSAPP — ela (01/12, print): "Não está chegando para o cliente". O cliente
+    // começou a conversa SEM estar salvo na agenda (título = o número); ela salvou o contato e o título virou o nome. O
+    // FILAZ passou a tratar como OUTRA conversa: o que chegou depois foi para um chat separado, e o que ela mandava pelo
+    // FILAZ ficava esperando a conversa "+55 96 …" (o título antigo) abrir — e falhava em 90 s. Agora, quando a conversa
+    // chega só com nome e esse nome não está ligado a um telefone, o FILAZ reconhece a conversa PELAS MENSAGENS que estão
+    // na tela (as mesmas que já estão guardadas num lead, vindas do PC): é o mesmo chat — junta o que ficou separado,
+    // passa a usar o título novo e o envio volta a sair.
+    if (dig.length < 10 && _ehFonePcInterno(phone) && msgs.length) {
+      try {
+        const real = await _pcAchaPelasMensagens(owner, msgs);
+        if (real) { const j = await _pcJunta(owner, phone, real, nome, msgs); if (j && j.ok) phone = real; }
+      } catch (_) {}
+    }
     await _pcNomeGuarda(owner, phone, nome);
+    // o que está na fila para sair por esta conversa passa a procurar o título de agora
+    try { (_pcFila.get(owner) || []).forEach(it => { if (it.phone === phone && it.nome !== nome) it.nome = nome; }); } catch (_) {}
     if (!msgs.length) return res.json({ ok: true, phone, novos: 0 });
     // (v453) a conversa foi ABERTA no WhatsApp do PC: as mensagens inteiras estão vindo — a prévia do aviso (pcav:) sai.
     // Se o aviso tinha criado a conversa pelo número interno e agora ela veio pelo telefone de verdade, a de mentira some.
@@ -2873,6 +2888,16 @@ app.post('/pc/espelho', async (req, res) => {
     } catch (_) {}
     let novas = msgs.filter(m => !tem.has(m.wamid));
     const _semEsp = t => String(t || '').replace(/\s+/g, '');
+    // (v470) a mesma mensagem já está NESTA conversa, vinda do PC com outra chave (a conversa mudou de título, ou foi
+    // juntada): não entra de novo. Conta por (de quem, minuto, texto igual): duas iguais no mesmo minuto seguem sendo duas.
+    try {
+      if (novas.length) {
+        const { data: doPc } = await supabase.from('messages').select('wamid, content, direction, timestamp').eq('owner', owner).eq('phone', phone).like('wamid', 'pc:%').order('id', { ascending: false }).limit(400);
+        const sobra = {};
+        (doPc || []).forEach(x => { if (tem.has(x.wamid)) return; const k = _pcChaveMsg(x.direction, x.timestamp, x.content); sobra[k] = (sobra[k] || 0) + 1; });
+        novas = novas.filter(m => { const k = _pcChaveMsg(m.direction, m.ts, m.content); if (sobra[k] > 0) { sobra[k]--; return false; } return true; });
+      }
+    } catch (_) {}
     const casadasEnv = [];
     // o que ELA enviou pelo FILAZ (fila do PC) aparece depois na tela do WhatsApp: é a MESMA mensagem — casa em vez de duplicar
     // (v463) a comparação não liga para espaço/quebra de linha: a mensagem de várias linhas enviada pelo FILAZ voltava
@@ -2957,6 +2982,12 @@ app.post('/pc/espelho', async (req, res) => {
       else if (!c.last_message_at || new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(String(c.last_message_at)) ? c.last_message_at : String(c.last_message_at) + 'Z').getTime() <= new Date(ult.ts).getTime())
         await supabase.from('contacts').update({ last_message_at: ult.ts, last_message_preview: previa, last_message_direction: ult.direction, last_message_status: ult.direction === 'outbound' ? ult.st : null }).eq('phone', phone).eq('owner', owner);
     }
+    // (v471) respondi pelo WhatsApp do PC (a última mensagem da tela é MINHA e acabou de entrar) = conversa lida no FILAZ
+    try {
+      const fimR = msgs.reduce((a, m) => (!a || m.ts >= a.ts) ? m : a, null);
+      if (fimR && fimR.direction === 'outbound' && novas.some(m => m.wamid === fimR.wamid))
+        await supabase.from('contacts').update({ unread_count: 0, first_unread_at: null }).eq('phone', phone).eq('owner', owner).gt('unread_count', 0);
+    } catch (_) {}
     // (v456) o tique da ÚLTIMA mensagem (minha) subiu: a lista de conversas mostra o mesmo tique
     if (subiram.size) {
       try {
@@ -3035,6 +3066,32 @@ async function _pcLimpaAvisos(owner, fones) {
 //   número de envio ficam como estavam no FILAZ; etiquetas e anotações da conversa do PC são somadas. Dali em diante o
 //   que vier do WhatsApp do PC com aquele nome (espelho e avisos) cai na conversa do lead.
 const _ehFonePcInterno = f => /^0000\d{12}$/.test(String(f || ''));
+// (v470) uma mensagem do WhatsApp do PC, para comparar: de quem, o minuto e o texto
+const _pcChaveMsg = (direcao, quando, texto) => { const s = String(quando || ''); const t = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : s + 'Z').getTime(); return direcao + '|' + (isNaN(t) ? 0 : Math.floor(t / 60000)) + '|' + String(texto || ''); };
+// De QUAL lead é a conversa que está na tela do WhatsApp do PC, pelas mensagens: procura as mesmas mensagens (de quem,
+// minuto e texto) já guardadas, vindas do PC, numa conversa COM telefone. Só responde com certeza: 3 ou mais iguais com
+// pelo menos uma DO CLIENTE (ou 5 ou mais), e nenhuma outra conversa parecida — texto que ela manda igual para vários
+// clientes no mesmo minuto não basta para confundir duas pessoas.
+async function _pcAchaPelasMensagens(owner, msgs) {
+  const cand = (msgs || []).filter(m => m && m.content && m.content.length >= 6 && m.content.length <= 100 && !/["\\\n\r]/.test(m.content));
+  if (cand.length < 3) return null;
+  const textos = [...new Set(cand.map(m => m.content))].slice(-20);
+  const { data, error } = await supabase.from('messages').select('phone, content, direction, timestamp').eq('owner', owner).like('wamid', 'pc:%').in('content', textos).limit(500);
+  if (error || !data) return null;
+  const alvo = new Set(cand.map(m => _pcChaveMsg(m.direction, m.ts, m.content)));
+  const por = {}; const vistos = new Set();
+  data.forEach(x => {
+    if (!x.phone || _ehFonePcInterno(x.phone)) return;
+    const k = _pcChaveMsg(x.direction, x.timestamp, x.content); if (!alvo.has(k)) return;
+    if (vistos.has(x.phone + '#' + k)) return; vistos.add(x.phone + '#' + k);
+    const o = por[x.phone] = por[x.phone] || { n: 0, lead: 0 }; o.n++; if (x.direction === 'inbound') o.lead++;
+  });
+  const ord = Object.keys(por).sort((a, b) => por[b].n - por[a].n);
+  if (!ord.length) return null;
+  const melhor = por[ord[0]], segundo = ord[1] ? por[ord[1]] : { n: 0 };
+  if (segundo.n >= 2) return null;
+  return ((melhor.n >= 3 && melhor.lead >= 1) || melhor.n >= 5) ? ord[0] : null;
+}
 async function _pcJunta(owner, de, para, nomePC, chegando) {
   if (!supabase || !owner) return { ok: false, erro: 'sem banco' };
   de = String(de || ''); para = String(para || '');
@@ -3149,11 +3206,12 @@ app.post('/pc/avisos', async (req, res) => {
       else await supabase.from('contacts').update(campos).eq('phone', phone).eq('owner', owner);
       novos++;
     }
-    // saiu da lista de não lidas do WhatsApp (ela leu por lá): a bolinha some no FILAZ
-    for (const nome of Object.keys(antes)) {
-      if (agora[nome] !== undefined) continue;
-      try { const phone = await _pcFoneDoNome(owner, nome); await supabase.from('contacts').update({ unread_count: 0, first_unread_at: null }).eq('phone', phone).eq('owner', owner).gt('unread_count', 0); lidas++; } catch (_) {}
-    }
+    // 🔵 (v471) Ela (01/12): "Porque quando eu abro uma conversa no FILAZ que foi enviada pelo PC já marca como lida?" /
+    // "Quando abro a conversa marca como lida já". A regra dela no FILAZ é: ABRIR NÃO MARCA COMO LIDA — só responder (ou
+    // marcar à mão). Nas conversas do WhatsApp do PC a bolinha copiava o WhatsApp: bastava a conversa SAIR da lista de não
+    // lidas de lá (ela abriu para ver, a lista rolou, ou o WhatsApp mostrou outra coisa na tela) e o FILAZ apagava a
+    // bolinha. Agora sair da lista NÃO apaga mais: a conversa do PC só fica lida no FILAZ quando ela RESPONDE (pelo FILAZ
+    // ou pelo WhatsApp — o espelho vê a resposta) ou quando marca como lida no FILAZ, igual às conversas da API.
     _pcAvisos[owner] = agora;
     res.json({ ok: true, novos, lidas });
   } catch (e) { console.error('PC avisos:', e.message); res.status(500).json({ error: e.message }); }
