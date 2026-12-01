@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 471;
+const SERVER_VER = 472;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -9536,6 +9536,8 @@ async function processNode(run, depth=0) {
     const name = ct?.name || phone;
     const notes = ct?.notes || '';
     let sendOk;
+    const _usaNotas = !!cfg.text && new RegExp(_VAR_NOTAS_RE.source, 'i').test(String(cfg.text));
+    let _soFoto = false;
     // Número deste passo: o configurado NO NÓ ou o HERDADO da execução
     // (definido por um passo anterior com número ou pelo Round Robin).
     // Só se pergunta uma vez — os passos seguintes herdam automaticamente.
@@ -9558,26 +9560,39 @@ async function processNode(run, depth=0) {
     else if (cfg.mode === 'template' && cfg.template_name) {
       sendOk = await sendBotTemplate(phone, acctId, { ...cfg, account_id: nodeAcct, _desde: run.created_at || null }, name, notes, botOwner);
     } else {
-      const text = applyVars(cfg.text || '', name, phone, notes);
+      // 🖼️ (v472) {notas} no bot = SÓ A FOTO das Anotações — ela: "a {notas} que for enviada é para enviar
+      // somente foto, se tiver texto desconsidere". O texto das Anotações não entra mais na mensagem;
+      // o resto do texto do passo (se houver) sai normalmente, e a foto vai logo depois.
+      const text = _usaNotas ? applyVars(cfg.text || '', name, phone, '').trim() : applyVars(cfg.text || '', name, phone, notes);
+      _soFoto = _usaNotas && !text && !cfg.image_url; // o passo é só "{notas}": o envio dele É a foto
       // Passo pode ter FOTO (com o texto de legenda) — sem texto e sem foto = nada a fazer
       sendOk = (text || cfg.image_url) ? await sendBotMsg(phone, acctId, text, botOwner, nodeAcct, cfg.image_url || null, null, { desde: run.created_at || null, runId }) : true;
     }
-    if (sendOk && sendOk !== 'repetido') _botAnotaPasso(runId, nodeId); // 🛡️ passo enviado nesta execução
+    if (sendOk && sendOk !== 'repetido' && !_soFoto) _botAnotaPasso(runId, nodeId); // 🛡️ passo enviado nesta execução
     {
-      // 📷 O passo usa {notas}: as FOTOS coladas nas Anotações do lead vão junto, depois do texto
+      // 📷 O passo usa {notas}: a FOTO colada nas Anotações do lead vai, depois do texto do passo
       // (ela anexou a simulação nas Anotações e esperava que o bot mandasse)
-      if (sendOk && cfg.text && new RegExp(_VAR_NOTAS_RE.source, 'i').test(String(cfg.text))) {
+      // 🛡️ passo barrado pelo anti-reenvio ('repetido') NÃO manda a foto de novo
+      if (sendOk && sendOk !== 'repetido' && _usaNotas) {
+        let _fotosForam = 0;
         try {
           if (typeof sendOk === 'string') sendOk = await _esperaEnvioDoBot(sendOk); // o texto precisa sair antes das fotos
           const fotos = sendOk ? await _fotosDasAnotacoes(phone, botOwner) : [];
           for (const f of fotos) {
             const url = await _linkTemporarioDoCofre(f.media_id);
             if (!url) { console.error('Foto das anotações sem link:', f.media_id); continue; }
-            const r = await sendBotMsg(phone, acctId, '', botOwner, nodeAcct, url, f.media_id);
-            if (typeof r === 'string') await _esperaEnvioDoBot(r);
+            let r = await sendBotMsg(phone, acctId, '', botOwner, nodeAcct, url, f.media_id);
+            if (typeof r === 'string') r = await _esperaEnvioDoBot(r);
+            if (r) _fotosForam++;
             await new Promise(res => setTimeout(res, 500));
           }
         } catch (e) { console.error('Fotos das anotações no bot:', e.message); }
+        // passo só com {notas}: sem foto que tenha saído, o passo FALHOU (segue por "Falha no envio" —
+        // o lead não recebe "o que achou da proposta?" sem ter recebido a simulação)
+        if (_soFoto) {
+          if (sendOk && _fotosForam) _botAnotaPasso(runId, nodeId);
+          else if (sendOk) { console.log('Bot: passo {notas} sem foto nas Anotações — falha no envio (' + phone + ')'); sendOk = false; }
+        }
       }
     }
     // A Meta (e o QR) aceitam a mensagem e só DEPOIS avisam que falhou (fora da
