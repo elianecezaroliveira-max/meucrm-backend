@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 473;
+const SERVER_VER = 475;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -1580,6 +1580,8 @@ app.post("/webhook", async (req, res) => {
         // (a notificação push já saiu lá em cima, antes das gravações)
         // Processa reply de bot ativo (texto OU clique em botão/lista)
         let _botCuidou = false;
+        // 🔔 (v474) foto, áudio, documento… do lead também encerram a sequência ("Parar se o lead responder")
+        if (_TIPOS_MIDIA_LEAD.includes(type)) { try { await _paraBotSeLeadRespondeu(from, ownerEmail); } catch (be) { console.error('Parar bot (mídia do lead):', be.message); } }
         if (['text','button','interactive'].includes(type) && content) {
           try {
             const _tratou = await handleBotReply(from, content, ownerEmail);
@@ -9504,9 +9506,19 @@ async function processNode(run, depth=0) {
         // TAREFA do fluxo ficava para trás. Faz este passo e para aqui (não segue o fluxo).
         try {
           const _n = await _nodeById(run.current_node_id);
-          if (_n && ['task', 'tags', 'move_stage', 'complete_task', 'mark_read'].includes(_n.type)) {
+          if (_n && ['task', 'tags', 'move_stage', 'complete_task', 'mark_read'].includes(_n.type)
+            && !(_n.type === 'mark_read' && _runsParadosPorResposta.has(String(runId)))) { // 🔔 (v474) parou porque o lead respondeu: NÃO marca como lida
             console.log('Bot encerrado, mas o passo "' + _n.type + '" foi executado assim mesmo (' + run.contact_phone + ')');
             await _executaPassoSilencioso(_n, run);
+            // ▶ (v475) parou porque o lead respondeu: este passo JÁ foi feito — o ponteiro anda, para o
+            // "Retomar de onde parou" não fazer de novo (tarefa em dobro). Sem próximo passo: nada a retomar.
+            if (_runsParadosPorResposta.has(String(runId))) {
+              try {
+                const _nx = await getNextNodeId(_n.id, null);
+                if (_nx) await supabase.from('bot_runs').update({ current_node_id: _nx }).eq('id', runId).eq('status', 'stopped');
+                else await _botParadosMuda(botOwner, m => { delete m[String(runId)]; });
+              } catch (_) {}
+            }
           }
         } catch (e) { console.error('passo silencioso pós-encerramento:', e.message); }
         return;
@@ -9602,6 +9614,9 @@ async function processNode(run, depth=0) {
     // o status antes de escolher a saída ("Enviada ✓" ou "Falha no envio").
     const _enviadoEm = Date.now(); // a mensagem saiu AGORA (o Cronômetro seguinte conta daqui)
     if (sendOk && typeof sendOk === 'string') sendOk = await _esperaEnvioDoBot(sendOk);
+    // 🔔 (v474) o lead respondeu ENQUANTO este passo saía e o bot parou por isso: o envio gravou "lida"
+    // por cima da mensagem dele — a conversa volta a ficar NÃO LIDA
+    if (runId && _runsParadosPorResposta.has(String(runId))) await _garanteNaoLida(phone, botOwner);
     // resolve as arestas deste nó (sucesso = sem rótulo / falha = __failed__)
     const medges = await _edgesFrom(nodeId);
     const okNxt   = medges?.find(e=>!e.label||e.label===''||e.label==='default')?.to_node_id || null;
@@ -9869,14 +9884,120 @@ async function _leadRespondeuNoMesmoDia(phone, owner) {
 // Encerra a sequência do bot quando o LEAD responde, se o bot pedir isso
 // (chave no passo "Início"). Não mexe em execuções que estão ESPERANDO resposta:
 // nessas a resposta é justamente o que faz o fluxo seguir.
+// 🔔 (v474) Bot PARADO PORQUE O LEAD RESPONDEU → a conversa tem de ficar NÃO LIDA. Ela: "Parar o bot quando
+// o lead enviar mensagem, mas garantir que a mensagem seja marcada como não lida". Três furos fechados:
+//   1) o passo do bot que estava SAINDO na hora (texto, foto, modelo) gravava "lida" por cima da mensagem do lead;
+//   2) o passo "Marcar como lida" logo depois era executado mesmo com a execução já encerrada;
+//   3) foto, áudio, documento… do lead não paravam a sequência (só texto e botão paravam).
+const _runsParadosPorResposta = new Map(); // id da execução → quando parou porque o lead respondeu
+const _TIPOS_MIDIA_LEAD = ['image', 'audio', 'video', 'document', 'sticker', 'location', 'contacts'];
+function _marcaParadoPorResposta(runId) {
+  const agora = Date.now();
+  _runsParadosPorResposta.set(String(runId), agora);
+  if (_runsParadosPorResposta.size > 500) for (const [k, t] of _runsParadosPorResposta) if (agora - t > 6 * 3600000) _runsParadosPorResposta.delete(k);
+}
+// Se o contador de não lidas está em zero, volta para 1 (a faixa "não lidas" nasce na última mensagem do lead).
+// Entra na MESMA fila do contador (_somaNaoLida) para não contar a mesma mensagem duas vezes.
+async function _garanteNaoLida(phone, owner) {
+  if (!supabase || !phone) return;
+  const chave = (owner || ' ') + '|' + phone;
+  const anterior = _filaUnread[chave] || Promise.resolve();
+  const agora = anterior.catch(() => {}).then(async () => {
+    try {
+      const { data: c } = await supabase.from('contacts').select('unread_count').eq('phone', phone).eq('owner', owner || ' ').maybeSingle();
+      if (!c || (c.unread_count || 0) > 0) return;
+      const { data: ult } = await supabase.from('messages').select('timestamp').in('phone', phoneVariants(phone)).eq('owner', owner || ' ')
+        .eq('direction', 'inbound').order('timestamp', { ascending: false }).limit(1).maybeSingle();
+      await supabase.from('contacts').update({ unread_count: 1, first_unread_at: (ult && ult.timestamp) || new Date().toISOString() }).eq('phone', phone).eq('owner', owner || ' ');
+    } catch (e) { console.error('Garante não lida:', e.message); }
+  });
+  _filaUnread[chave] = agora;
+  await agora;
+  if (_filaUnread[chave] === agora) delete _filaUnread[chave];
+}
+// ▶ (v475) RETOMAR DE ONDE PAROU. Ela: "para esses que parar o bot por conta da resposta, tem a opção de
+// retomar onde parou?" — não tinha: só dava para iniciar o bot de novo, do começo (repetindo as primeiras
+// mensagens). Agora cada execução parada PELA RESPOSTA DO LEAD fica anotada (settings bot_parados::<dono> =
+// { idDaExecução: { id, phone, bot_id, quando } }, 7 dias) e a conversa ganha a faixa "▶ Retomar de onde parou".
+// Regras de segurança (nada sai sozinho, nada sai duas vezes):
+//   • só retoma com o CLIQUE dela, e um clique só (a troca de 'stopped' é atômica);
+//   • só a execução que parou porque o lead respondeu — a que ela parou no "■ Parar" não entra;
+//   • não retoma se o bot foi desligado, se o passo sumiu (bot editado), se já há outro bot em andamento
+//     para o lead, ou se outro disparo veio depois da parada;
+//   • segue do passo em que o ponteiro ficou (o que já saiu não se repete — e o anti-reenvio continua valendo);
+//   • parou no meio de um Cronômetro: se ainda falta tempo, espera o que falta; se já passou, segue na hora;
+//   • continua pelo MESMO número que vinha falando com o lead.
+const _BOT_PARADO_DIAS = 7;
+async function _botParadosLe(owner) {
+  try {
+    const { data } = await supabase.from('settings').select('value').eq('key', 'bot_parados::' + (owner || ' ')).maybeSingle();
+    const o = JSON.parse((data && data.value) || '{}');
+    return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+  } catch (_) { return {}; }
+}
+async function _botParadosGrava(owner, mapa) {
+  const corte = Date.now() - _BOT_PARADO_DIAS * 86400000, limpo = {};
+  for (const [id, v] of Object.entries(mapa || {})) if (v && v.quando && Date.parse(v.quando) > corte) limpo[id] = v;
+  try { await supabase.from('settings').upsert({ key: 'bot_parados::' + (owner || ' '), value: JSON.stringify(limpo), updated_at: new Date().toISOString() }, { onConflict: 'key' }); }
+  catch (e) { console.error('bot_parados (gravar):', e.message); }
+}
+const _botParadosFila = {}; // ler-mudar-gravar, uma mudança por vez por dono
+function _botParadosMuda(owner, fn) {
+  const k = owner || ' ';
+  const p = (_botParadosFila[k] || Promise.resolve()).catch(() => {}).then(async () => { const m = await _botParadosLe(owner); fn(m); await _botParadosGrava(owner, m); });
+  _botParadosFila[k] = p;
+  return p.catch(e => console.error('bot_parados:', e.message));
+}
+// A execução deste lead que parou porque ele respondeu e AINDA pode ser retomada (ou null)
+async function _botParadoDoLead(owner, phone) {
+  const mapa = await _botParadosLe(owner);
+  const variantes = phoneVariants(phone).map(String);
+  const ids = Object.keys(mapa).filter(id => mapa[id] && variantes.includes(String(mapa[id].phone)))
+    .sort((a, b) => Date.parse(mapa[b].quando) - Date.parse(mapa[a].quando));
+  if (!ids.length) return null;
+  const reg = mapa[ids[0]];
+  if (Date.now() - Date.parse(reg.quando) > _BOT_PARADO_DIAS * 86400000) return null;
+  const { data: run } = await supabase.from('bot_runs').select('*').eq('id', reg.id).eq('owner', owner || ' ').maybeSingle();
+  if (!run || run.status !== 'stopped' || !run.current_node_id) return null;
+  // outro bot em andamento para o lead, ou outro disparo DEPOIS da parada: esta execução ficou para trás
+  const { data: outras } = await supabase.from('bot_runs').select('id, status, created_at').eq('contact_phone', run.contact_phone).eq('owner', owner || ' ')
+    .order('created_at', { ascending: false }).limit(30);
+  if ((outras || []).some(o => String(o.id) !== String(run.id) && (['running', 'waiting_reply', 'paused'].includes(o.status) || Date.parse(o.created_at) > Date.parse(reg.quando)))) return null;
+  if (!(await _botAtivo(run.bot_id))) return null;
+  const node = await _nodeById(run.current_node_id);
+  if (!node || node.type === 'end' || node.type === 'start') return null;
+  return { run, reg, node };
+}
+// O que o bot vai fazer ao retomar (texto curto para ela conferir antes de clicar)
+async function _botProximoResumo(run, node) {
+  let n = node;
+  if (n.type === 'pause') {
+    const falta = run.pause_until ? Date.parse(run.pause_until) - Date.now() : 0;
+    if (falta > 0) { const min = Math.ceil(falta / 60000); return 'termina o cronômetro (falta' + (min >= 120 ? 'm cerca de ' + Math.round(min / 60) + ' h' : min > 1 ? 'm ' + min + ' min' : ' menos de 1 min') + ') e segue o fluxo'; }
+    const nx = await getNextNodeId(n.id, null);
+    n = nx ? await _nodeById(nx) : null;
+    if (!n) return 'o fluxo termina aqui (não há mais passos)';
+  }
+  let cfg = n.config || {};
+  try { if (typeof cfg === 'string') cfg = JSON.parse(cfg); } catch (_) { cfg = {}; }
+  if (n.type === 'message') {
+    if (cfg.mode === 'template' && cfg.template_name) return 'envia o modelo "' + cfg.template_name + '"';
+    const t = String(cfg.text || '').replace(/\s+/g, ' ').trim();
+    return t ? 'envia "' + (t.length > 110 ? t.slice(0, 110) + '…' : t) + '"' : (cfg.image_url ? 'envia uma foto' : 'envia a próxima mensagem');
+  }
+  const rot = { task: 'cria a tarefa', tags: 'mexe nas etiquetas', move_stage: 'muda a etapa', complete_task: 'conclui tarefas', mark_read: 'marca como lida',
+    wait_reply: 'aguarda a resposta do lead', condition: 'avalia a condição', business_hours: 'confere o horário comercial', wait_until: 'aguarda até o horário marcado' };
+  return (rot[n.type] || 'segue para o próximo passo') + ' e continua o fluxo';
+}
 async function _paraBotSeLeadRespondeu(phone, owner) {
   if (!supabase) return;
   try {
-    let q = supabase.from('bot_runs').select('id, bot_id')
+    let q = supabase.from('bot_runs').select('id, bot_id, owner')
       .eq('contact_phone', phone).in('status', ['running', 'paused']);
     if (owner) q = q.eq('owner', owner);
     const { data: runs } = await q;
     if (!runs || !runs.length) return;
+    let _donoParado = null, _parou = 0;
     for (const r of runs) {
       const { data: ini } = await supabase.from('bot_nodes').select('config')
         .eq('bot_id', r.bot_id).eq('type', 'start').limit(1).maybeSingle();
@@ -9884,9 +10005,12 @@ async function _paraBotSeLeadRespondeu(phone, owner) {
       try { cfg = typeof ini?.config === 'string' ? JSON.parse(ini.config) : (ini?.config || {}); } catch (_) {}
       if (cfg && cfg.parar_ao_responder) {
         await stopRun(r.id, 'stopped');
+        _marcaParadoPorResposta(r.id); _parou++; _donoParado = r.owner || owner || null;
+        try { await _botParadosMuda(_donoParado, m => { m[String(r.id)] = { id: r.id, phone, bot_id: r.bot_id, quando: new Date().toISOString() }; }); } catch (_) {} // ▶ (v475) pode ser retomada
         console.log('Bot encerrado: o lead respondeu (' + phone + ')');
       }
     }
+    if (_parou) await _garanteNaoLida(phone, _donoParado); // 🔔 a mensagem do lead fica NÃO LIDA
   } catch (e) { console.error('parar bot ao responder:', e.message); }
 }
 
@@ -13121,6 +13245,61 @@ app.post('/bots/:id/start-open-tasks', async (req,res) => {
     }
     console.log(`Disparo em massa (tarefas abertas) bot ${botId}: ${started} iniciados, ${skipped} pulados de ${phones.length}`);
   })().catch(e=>console.error('Disparo em massa falhou:', e.message));
+});
+// ▶ (v475) RETOMAR DE ONDE PAROU — a execução deste lead que parou porque ele respondeu (ou {} se não há)
+app.get('/bot-runs/parado/:phone', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.json({});
+  try {
+    const a = await _botParadoDoLead(req.owner, req.params.phone);
+    if (!a) return res.json({});
+    let nome = 'Bot';
+    try { const { data: bt } = await supabase.from('bots').select('name').eq('id', a.run.bot_id).maybeSingle(); if (bt && bt.name) nome = bt.name; } catch (_) {}
+    res.json({ id: a.run.id, bot: nome, quando: a.reg.quando, proximo: await _botProximoResumo(a.run, a.node) });
+  } catch (e) { console.error('bot parado (ver):', e.message); res.json({}); }
+});
+app.post('/bot-runs/:id/retomar', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.status(500).json({ error: 'Supabase não configurado' });
+  try {
+    const mapa = await _botParadosLe(req.owner);
+    const reg = mapa[String(req.params.id)];
+    const a = reg ? await _botParadoDoLead(req.owner, reg.phone) : null;
+    if (!a || String(a.run.id) !== String(req.params.id))
+      return res.status(409).json({ error: 'Não dá mais para retomar este bot: ele já foi retomado, foi desligado ou alterado, ou já há outro bot em andamento para este lead.' });
+    const { run, node } = a;
+    const agora = new Date().toISOString();
+    let novo = { status: 'running', pause_until: null, updated_at: agora }, segue = run.current_node_id, esperando = false;
+    if (node.type === 'pause') {
+      const falta = run.pause_until ? Date.parse(run.pause_until) - Date.now() : 0;
+      if (falta > 0) { novo = { status: 'paused', updated_at: agora }; esperando = true; } // ainda falta cronômetro: o ciclo segue na hora marcada
+      else {
+        const nx = await getNextNodeId(node.id, null);
+        if (!nx) { // o cronômetro era o último passo: não há o que mandar
+          await supabase.from('bot_runs').update({ status: 'completed', updated_at: agora }).eq('id', run.id).eq('owner', req.owner || ' ').eq('status', 'stopped');
+          await _botParadosMuda(req.owner, m => { delete m[String(run.id)]; });
+          return res.json({ success: true, fim: true });
+        }
+        segue = nx; novo.current_node_id = nx;
+      }
+    }
+    // 🔒 UM clique só: quem trocar 'stopped' primeiro leva; o segundo clique (ou a outra aba) não acha nada
+    const { data: pegou } = await supabase.from('bot_runs').update(novo).eq('id', run.id).eq('owner', req.owner || ' ').eq('status', 'stopped').select('id');
+    if (!pegou || !pegou.length) return res.status(409).json({ error: 'Este bot já foi retomado.' });
+    _runsParadosPorResposta.delete(String(run.id));
+    await _botParadosMuda(req.owner, m => { delete m[String(run.id)]; });
+    if (run.account_id) _runsTravados.set(String(run.id), run.account_id); // continua pelo MESMO número
+    try { _audita(req, 'Retomar bot', 'lead ' + run.contact_phone + ' · de onde parou'); } catch (_) {}
+    res.json({ success: true, esperando });
+    if (!esperando) processNode({ ...run, ...novo, current_node_id: segue, _travaConta: !!run.account_id }).catch(e => console.error('Retomar bot:', e.message));
+  } catch (e) { console.error('Retomar bot:', e.message); if (!res.headersSent) res.status(500).json({ error: 'Não consegui retomar o bot.' }); }
+});
+// ✕ na faixa: ela não quer retomar este — some da conversa (a execução continua parada)
+app.post('/bot-runs/:id/dispensar', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.json({ success: true });
+  try { await _botParadosMuda(req.owner, m => { delete m[String(req.params.id)]; }); } catch (_) {}
+  res.json({ success: true });
 });
 app.get('/bot-runs/contact/:phone', async (req,res) => {
   if (!supabase) return res.json([]);
@@ -16419,6 +16598,8 @@ app.post('/evolution-webhook', async (req, res) => {
 
         // Bot e n8n só para mensagens RECEBIDAS
         let _botCuidouQr = false;
+        // 🔔 (v474) foto, áudio, documento… do lead também encerram a sequência ("Parar se o lead responder")
+        if (!fromMe && _TIPOS_MIDIA_LEAD.includes(type)) { try { await _paraBotSeLeadRespondeu(phone, ownerEmail); } catch (be) { console.error('Parar bot (mídia do lead):', be.message); } }
         if (!fromMe && type === 'text' && content) {
           try { _botCuidouQr = !!(await handleBotReply(phone, content, ownerEmail)); } catch(be) { console.error('Bot reply error:', be.message); }
         }
