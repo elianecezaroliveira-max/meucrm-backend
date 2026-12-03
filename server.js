@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 475;
+const SERVER_VER = 476;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -6628,8 +6628,33 @@ app.post("/notes", async (req, res) => {
     media_id: mediaId, media_mime_type: mediaMime,
   }).select().single();
   if (error) return res.status(500).json({ error: error.message });
+  // 🖼️ (v476) UMA FOTO SÓ nas Anotações — garantido AQUI, no servidor. Ela (03/12): "Não era para ter somente
+  // uma foto nas anotações?" — a tela (v692) olhava as fotos que existiam ANTES de subir a nova; duas coladas
+  // quase juntas (Ctrl+V duas vezes) não se enxergavam e ficavam as duas. Agora, gravada a foto nova, o servidor
+  // tira as outras fotos das Anotações deste lead (vão para a lixeira de mensagens, 30 dias).
+  if (data && mediaId && txt === _FOTO_ANOTACAO_MARCA) { try { await _umaFotoSoNasAnotacoes(req.owner, String(phone), data); } catch (e) { console.error('Uma foto só nas anotações:', e.message); } }
   res.json({ success: true, data });
 });
+// Tira as OUTRAS fotos das Anotações do lead: fica só a mais nova. Duas gravações ao mesmo tempo: cada uma só
+// tira as que são MAIS VELHAS que ela (hora; empate → id menor) — nunca as duas se apagam, sempre sobra uma.
+async function _umaFotoSoNasAnotacoes(owner, phone, nova) {
+  const OW = owner || ' ';
+  const { data: outras } = await supabase.from('messages').select('*')
+    .in('phone', phoneVariants(phone)).eq('owner', OW).eq('type', 'note').eq('content', _FOTO_ANOTACAO_MARCA).limit(50);
+  const tN = Date.parse(nova.timestamp) || Date.now();
+  const maisVelha = (m) => {
+    if (!m || String(m.id) === String(nova.id) || !m.media_id) return false;
+    const t = Date.parse(m.timestamp) || 0;
+    if (t !== tN) return t < tN;
+    const a = Number(m.id), z = Number(nova.id);
+    return (Number.isFinite(a) && Number.isFinite(z)) ? a < z : String(m.id) < String(nova.id);
+  };
+  const velhas = (outras || []).filter(maisVelha);
+  if (!velhas.length) return 0;
+  try { await _msgLixGuarda(OW, phone, _FOTO_ANOTACAO_MARCA, velhas, velhas.length > 1 ? 'fotos das anotações' : 'uma mensagem'); } catch (e) { console.error('Lixeira (foto das anotações):', e.message); }
+  await supabase.from('messages').delete().in('id', velhas.map(m => m.id)).eq('owner', OW).eq('type', 'note').eq('content', _FOTO_ANOTACAO_MARCA);
+  return velhas.length;
+}
 
 // ── Mensagens de um contato ──
 // Busca pelas DUAS variantes do número (com e sem o nono dígito): mensagens
