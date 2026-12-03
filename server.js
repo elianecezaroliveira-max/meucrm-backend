@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 476;
+const SERVER_VER = 477;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -11962,12 +11962,14 @@ async function _iaSugere(owner, phone, forcar, opts) {
   for (const e of mem.exemplos) {
     for (const r of [].concat(e.resposta || [])) {
       const mb = /^\[bot: (.+)\]$/.exec(String(r)), mr = /^\[rapida: \/(.+)\]$/.exec(String(r));
-      const falas = [].concat(e.lead || []).map(x => String(x).slice(0, 90)).filter(Boolean);
+      // (v477) "Sim" sozinho não diz o momento: junto vai o que EU tinha dito antes
+      const _antes = String([].concat(e.contexto || []).filter(x => /^Eu: /.test(String(x))).slice(-1)[0] || '').replace(/^Eu: /, '').replace(/\s+/g, ' ').trim().slice(0, 70);
+      const falas = [].concat(e.lead || []).map(x => String(x).slice(0, 90)).filter(Boolean).map(f => '"' + f + '"' + (_antes ? ' (depois de eu dizer: "' + _antes + '")' : ''));
       if (mb) { const b = bots.find(x => x.nome.toLowerCase() === mb[1].trim().toLowerCase()); if (b) (usos.bots[b.id] = usos.bots[b.id] || []).push(...falas); }
       if (mr) (usos.rapidas[mr[1].trim().toLowerCase()] = usos.rapidas[mr[1].trim().toLowerCase()] || []).push(...falas);
     }
   }
-  const _falas = arr => [...new Set(arr || [])].slice(-4).map(f => '"' + f + '"').join(' / ');
+  const _falas = arr => [...new Set(arr || [])].slice(-4).join(' / ');
   const _momento = (manual, aprendidas) => [manual ? 'SÓ QUANDO: ' + manual : '', (aprendidas && aprendidas.length) ? 'aprendido dos seus usos — ela dispara quando o lead diz: ' + _falas(aprendidas) : ''].filter(Boolean).join(' · ');
   // 🏷️ (v465) resposta rápida ou bot que é do OUTRO convênio pelo nome ("/segurança siape" para um lead INSS) não é sugerido
   const _botOutro = id => { const b = bots.find(x => x.id === id); return !!b && _iaDeOutroConvenio(_convLead, b.nome); };
@@ -11994,7 +11996,8 @@ async function _iaSugere(owner, phone, forcar, opts) {
     + '- NUNCA termine uma mensagem com ponto final: ela escreve como no WhatsApp ("Vou verificar e já te aviso", sem o ponto no fim). Interrogação, exclamação e emoji no fim continuam valendo.\n'
     + '- VOCÊ NÃO VÊ O SISTEMA DO BANCO: só ela sabe se o saldo chegou, se veio maior ou menor, se enquadrou, se averbou, se o valor foi creditado, se a proposta foi digitada ou cancelada. NUNCA afirme nada disso se ELA não escreveu nesta conversa. Se a resposta depende disso, entregue só o esqueleto com marcador ([VALOR]) do que ela costuma mandar nesse passo, ou {"mensagens":[]}.\n'
     + '- TAMANHO: ela responde curto. Confirmação é "Isso mesmo", "Está bem", "Sim, …" e para aí. Se a resposta cabe em 5 palavras, use 5 palavras. PROIBIDO fechar com "Se precisar, estou à disposição", "Qualquer dúvida, me avisa", "Se precisar de ajuda…" ou parecido.\n'
-    + '- Só TEXTO escrito por ela, personalizado para ESTE cliente e para o momento da operação dele. Nada de atalho, bot, modelo pronto ou bloco padrão copiado.\n'
+    + (_SO_TEXTO ? '- Só TEXTO escrito por ela, personalizado para ESTE cliente e para o momento da operação dele. Nada de atalho, bot, modelo pronto ou bloco padrão copiado.\n'
+      : '- Texto escrito por ela, personalizado para ESTE cliente e para o momento da operação dele — OU um item pronto da lista "RESPOSTAS PRONTAS E BOTS DELA" ({"rapida":"/x"} ou {"bot":"Nome"}), quando a conversa está exatamente no momento dele. ELA COSTUMA RESPONDER PARTE ESCRITA E PARTE POR BOT: nos exemplos, "Eu: [bot: Nome]" e "Eu: [rapida: /x]" mostram que naquele ponto ela DISPAROU o item. Quando a situação de agora é a mesma do exemplo (mesma fala do lead depois da mesma mensagem minha), devolva as mensagens NA MESMA ORDEM do exemplo, com o item no lugar dele (ex.: "Está bem" e, em seguida, {"bot":"Nome"}). NUNCA escreva com as suas palavras o que o bot ou a rápida já mandam (ex.: se ela dispara o bot que envia a lista, não escreva "vou te enviar a lista…" nem outra promessa no lugar).\n')
     + '- Onde os exemplos têm {nome}, use o primeiro nome do lead' + (primeiro ? ' ("' + primeiro + '")' : '') + '; onde têm {meu_whatsapp}, mantenha {meu_whatsapp}.\n'
     + '- Nunca invente valor, parcela, taxa, prazo, banco ou nome que não esteja na conversa, nas notas ou no manual. Sem o dado, use a frase de espera ("Vou verificar e já retorno aqui 🙏🏼").\n'
     + '- Se a frase só fizer sentido COM um número que não está na conversa, escreva o marcador entre colchetes para ELA preencher antes de enviar ([VALOR LIBERADO], [VALOR DA PARCELA], [SALDO DEVEDOR], [BANCO], [Nº DO CONTRATO], [DATA]) — nunca um número chutado. Se nem com marcador a frase fizer sentido, use a frase de espera.\n'
@@ -12453,7 +12456,11 @@ async function _iaGuardaExemplo(owner, b) {
   if (!leadLinhas.length) { // app antigo / varredura: lê do banco a última fala do lead
     const { data: brutas } = await supabase.from('messages').select('*').in('phone', phoneVariants(phone)).eq('owner', owner || ' ')
       .order('timestamp', { ascending: false }).order('id', { ascending: false }).limit(20);
-    const msgs = (brutas || []).filter(m => m && m.type !== 'note').slice(0, 16).reverse().filter(m => !(m.direction === 'outbound' && enviadas.includes(String(m.content || '').trim())));
+    // (v477) só o que veio ANTES da resposta dela: quando ELA abria o assunto ("Deseja seguir com a proposta?") e o
+    // lead respondia depois ("Sim"), esse "Sim" era guardado como a fala que ela tinha respondido — exemplo ao contrário
+    const _qd = ts => { const d = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(String(ts)) ? ts : String(ts) + 'Z'); return isNaN(d) ? 0 : d.getTime(); };
+    const _ate = b.ate ? _qd(b.ate) : 0;
+    const msgs = (brutas || []).filter(m => m && m.type !== 'note' && (!_ate || _qd(m.timestamp) < _ate)).slice(0, 16).reverse().filter(m => !(m.direction === 'outbound' && enviadas.includes(String(m.content || '').trim())));
     const doLead = [];
     for (let i = msgs.length - 1; i >= 0 && msgs[i].direction !== 'outbound'; i--) doLead.unshift(msgs[i]);
     if (!doLead.length) return { ok: true, guardado: false, motivo: 'o lead não tinha falado' };
@@ -12483,15 +12490,25 @@ async function _iaGuardaExemplo(owner, b) {
     const iguais = e => JSON.stringify([e.lead, e.resposta]) === JSON.stringify([ex.lead, ex.resposta]);
     const antigo = mem.exemplos.find(e => e.chave && e.chave === chave);
     // o cartão ✨ guarda também o que foi SUGERIDO; a varredura não sobrescreve isso
-    if (b.auto && antigo && (antigo.origem === 'aceita' || antigo.origem === 'editada')) return { ok: true, guardado: false, motivo: 'o cartão já aprendeu esta fala', total: mem.exemplos.length };
+    if (b.auto && antigo && (antigo.origem === 'aceita' || antigo.origem === 'editada')) {
+      // 🤖 (v477) …mas se a varredura viu um BOT ou uma rápida que o cartão não registrou (ela disparou pelo "#"
+      // ou pelo "/"), o exemplo do cartão GANHA o que faltava — o que foi sugerido e a origem ficam como estão
+      const faltam = ex.resposta.filter(r => /^\[(bot|rapida): /.test(r) && ![].concat(antigo.resposta || []).includes(r));
+      if (!faltam.length) return { ok: true, guardado: false, motivo: 'o cartão já aprendeu esta fala', total: mem.exemplos.length };
+      antigo.resposta = ex.resposta;
+      if (b._lote) { mem.brutoExemplos = ''; b._lote.sujo = true; }
+      else await _iaMemoriaGrava(owner, 'exemplos', mem.exemplos.map(o => JSON.stringify(o)).join('\n'));
+      return { ok: true, guardado: true, completado: true, total: mem.exemplos.length, origem: antigo.origem };
+    }
     let lista = mem.exemplos.filter(e => !(e.chave && e.chave === chave)); // a versão anterior desta mesma fala sai
     // 🎓 no treino, ensinar de novo o mesmo par (com outro motivo) SUBSTITUI o antigo — nunca "repetido"
     if (treino) lista = lista.filter(e => !iguais(e));
     else if (lista.some(iguais)) return { ok: true, guardado: false, motivo: 'repetido', total: mem.exemplos.length };
     lista = lista.concat([ex]);
     const cabe = lista.length > 3000 ? lista.slice(lista.length - 3000) : lista; // teto: as mais recentes ficam
-    await _iaMemoriaGrava(owner, 'exemplos', cabe.map(o => JSON.stringify(o)).join('\n'));
-    if (!treino) _iaAprendeFicha(owner, phone, enviadas).catch(() => {}); // 🧠 (v423) a regra de formalização que ela acabou de explicar vira ficha
+    if (b._lote) { mem.exemplos = cabe; mem.brutoExemplos = ''; b._lote.sujo = true; } // (lote: grava uma vez só, no fim)
+    else await _iaMemoriaGrava(owner, 'exemplos', cabe.map(o => JSON.stringify(o)).join('\n'));
+    if (!treino && !b._lote) _iaAprendeFicha(owner, phone, enviadas).catch(() => {}); // 🧠 (v423) a regra de formalização que ela acabou de explicar vira ficha
     return { ok: true, guardado: true, total: cabe.length, origem: ex.origem };
   });
 }
@@ -12519,11 +12536,49 @@ async function _iaTextosAutomaticos(owner) {
   return fixos;
 }
 // De quem é este texto pronto (rápida "/x" ou bot id)? null se não for texto pronto
-function _iaDonoDoTexto(txt, fixos) {
+function _iaDonoDoTexto(txt, fixos, prefere) {
   const t = String(txt || '').replace(/\s+/g, ' ').trim().toLowerCase();
   if (!t) return null;
-  const d = ((fixos && fixos.donos) || []).find(x => x.fixo === t || (x.fixo.length >= 20 && t.startsWith(x.fixo.slice(0, 40))));
-  return d ? d.dono : null;
+  const todos = ((fixos && fixos.donos) || []).filter(x => x.fixo === t || (x.fixo.length >= 20 && t.startsWith(x.fixo.slice(0, 40))));
+  if (!todos.length) return null;
+  const d = (prefere === 'rapida' && todos.find(x => x.dono && x.dono.rapida)) || todos[0]; // (v477) enviado por ELA: é a rápida "/x", não o bot que tem o mesmo texto
+  return d.dono;
+}
+// 🤖 (v477) O QUE ELA FEZ numa rajada de respostas, do jeito que a memória guarda: o texto que ela escreveu,
+// "[rapida: /x]" e "[bot: Nome]". Ela (03/12): "Porque toda vez sugere isso se na maioria das vezes eu mando
+// parte escrita e parte por bot?" — a IA só via a parte escrita: o bot era reconhecido pelo TEXTO das mensagens
+// dele, e bastava o bot mandar uma FOTO (a lista de documentos) para a resposta inteira ser jogada fora; ficava
+// na memória só o "Está bem" e a IA inventava o resto. Agora o bot é reconhecido pela EXECUÇÃO de verdade
+// (bot_runs): entra o marcador do bot certo, e tudo o que o bot mandou (texto, foto, modelo) é pulado.
+//   rajada: mensagens enviadas, da mais antiga para a mais nova · runs: [{ bot_id, t }] em ordem de tempo
+//   devolve a lista, ou null quando a rajada não ensina (foto/link/modelo que ELA mandou à mão)
+function _iaMontaResposta(rajada, runs, fixos, catalogo, quando) {
+  const out = []; let ri = 0, botLigado = false, temBotDeVerdade = false;
+  const nomeBot = id => (((catalogo && catalogo.bots) || []).find(x => x.id === String(id)) || {}).nome || '';
+  for (const m of (rajada || [])) {
+    const tm = quando(m.timestamp);
+    while (ri < (runs || []).length && runs[ri].t <= tm + 1500) {
+      const nome = nomeBot(runs[ri].bot_id); ri++; botLigado = true;
+      if (!nome) continue; // bot apagado ou desligado: as mensagens dele são puladas, sem marcador
+      const marca = '[bot: ' + nome + ']';
+      if (out[out.length - 1] !== marca) out.push(marca);
+      temBotDeVerdade = true;
+    }
+    const dela = !!m.sent_by; // (o que ELA manda pelo FILAZ leva o autor; o que o bot manda, não)
+    const txt = String(m.content || '').trim();
+    if (!dela && botLigado) continue; // mensagem que o BOT mandou: não é resposta escrita dela
+    if ((m.type && m.type !== 'text') || !txt || _iaTemLink(txt)) return null; // modelo, áudio, foto ou link dela: não é texto para aprender
+    const dono = _iaDonoDoTexto(txt, fixos, dela ? 'rapida' : null);
+    if (dono) {
+      if (dono.bot && temBotDeVerdade) continue; // o bot já entrou pela execução: o texto dele não vira um segundo marcador (bots INSS × SIAPE com o mesmo texto)
+      const marca = dono.bot ? ('[bot: ' + (nomeBot(dono.bot) || dono.bot) + ']') : ('[rapida: /' + dono.rapida + ']');
+      if (out[out.length - 1] !== marca) out.push(marca); // vários nós do mesmo bot = um marcador só
+      continue;
+    }
+    if (_iaEhAutomatica(txt, fixos)) return null;
+    out.push(txt);
+  }
+  return out;
 }
 // 🎯 MOMENTOS: para cada rápida/bot, quando a IA pode sugerir (texto dela). Sem momento
 // cadastrado, o texto pronto NUNCA aparece na sugestão (ela dispara pelo "/" e "#").
@@ -12546,7 +12601,8 @@ async function _iaVarreRespostas() {
   const agora = Date.now();
   const desde = _iaVarridoAte || (agora - 30 * 60000);
   // 💸 só o que chegou desde a última varredura (com folga de 5 min) — não as 300 últimas sempre
-  let { data: brutas } = await supabase.from('messages').select('id, phone, direction, type, content, timestamp, account_id')
+  const _temAutor = await _colunaSentBy();
+  let { data: brutas } = await supabase.from('messages').select('id, phone, direction, type, content, timestamp, account_id' + (_temAutor ? ', sent_by' : ''))
     .eq('owner', owner || ' ').gte('timestamp', new Date(desde - 5 * 60000).toISOString())
     .order('timestamp', { ascending: false }).order('id', { ascending: false }).limit(300);
   // 💻 (v444) o que veio do WhatsApp do PC (número pessoal) não ensina a IA
@@ -12556,6 +12612,13 @@ async function _iaVarreRespostas() {
   for (const m of (brutas || [])) { if (!m || m.type === 'note') continue; if (!porFone.has(m.phone)) porFone.set(m.phone, []); porFone.get(m.phone).push(m); }
   const fixos = await _iaTextosAutomaticos(owner);
   const catalogo = await _iaCatalogo(owner);
+  // 🤖 (v477) as execuções de bot do período: é por elas que a IA sabe QUAL bot ela disparou em cada resposta
+  const runsPorFone = new Map();
+  try {
+    const { data: rs } = await supabase.from('bot_runs').select('id, bot_id, contact_phone, created_at').eq('owner', owner || ' ')
+      .gte('created_at', new Date(desde - 60 * 60000).toISOString()).order('created_at', { ascending: true }).limit(1000);
+    for (const r of (rs || [])) { const k8 = String(r.contact_phone || '').replace(/\D/g, '').slice(-8); if (!k8) continue; if (!runsPorFone.has(k8)) runsPorFone.set(k8, []); runsPorFone.get(k8).push({ bot_id: r.bot_id, t: quando(r.created_at) }); }
+  } catch (_) {}
   let novos = 0; const paraNovidades = [];
   for (const [fone, lista] of porFone) { // lista: da mais nova para a mais antiga
     let k = 0;
@@ -12564,23 +12627,14 @@ async function _iaVarreRespostas() {
     const t = quando(lista[k].timestamp);
     if (agora - t < 2 * 60000) continue; // a rajada dela pode não ter acabado
     if (t <= desde) continue;            // esta conversa já foi olhada
-    const enviadas = []; let i = k, ok = true;
-    for (; i < lista.length && lista[i].direction === 'outbound'; i++) {
-      const m = lista[i], txt = String(m.content || '').trim();
-      if ((m.type && m.type !== 'text') || !txt || _iaTemLink(txt)) { ok = false; break; } // modelo, áudio, foto ou link: não é texto dela para aprender
-      // 🤖 texto de bot/rápida que ELA disparou: vira o marcador "[bot: Nome]"/"[rapida: /x]" — assim a
-      // IA aprende EM QUE MOMENTO ela usa cada um (antes a resposta inteira era jogada fora)
-      const dono = _iaDonoDoTexto(txt, fixos);
-      if (dono) {
-        const marca = dono.bot ? ('[bot: ' + ((catalogo.bots.find(b => b.id === dono.bot) || {}).nome || dono.bot) + ']') : ('[rapida: /' + dono.rapida + ']');
-        if (enviadas[0] !== marca) enviadas.unshift(marca); // vários nós do mesmo bot = um marcador só
-        continue;
-      }
-      if (_iaEhAutomatica(txt, fixos)) { ok = false; break; }
-      enviadas.unshift(txt);
-    }
-    if (!ok || !enviadas.length) continue;
-    if (i < lista.length && lista[i].direction !== 'inbound') continue;
+    // 🤖 texto de bot/rápida que ELA disparou vira o marcador "[bot: Nome]"/"[rapida: /x]" — assim a IA aprende
+    // EM QUE MOMENTO ela usa cada um. (v477) O bot vem da EXECUÇÃO de verdade; o que ele mandou é pulado.
+    let i = k; while (i < lista.length && lista[i].direction === 'outbound') i++;
+    const rajada = lista.slice(k, i).reverse(); // da mais antiga para a mais nova
+    const _tIni = i < lista.length ? quando(lista[i].timestamp) : quando(rajada[0].timestamp) - 10000;
+    const _runs = (runsPorFone.get(String(fone).replace(/\D/g, '').slice(-8)) || []).filter(r => r.t >= _tIni - 2000 && r.t <= t + 2000);
+    const enviadas = _iaMontaResposta(rajada, _runs, fixos, catalogo, quando);
+    if (!enviadas || !enviadas.length) continue;
     // o que o lead disse ANTES desta resposta (e não o que ele mandou depois dela) + 4 linhas de contexto.
     // Se a fala do lead ficou fora da janela lida (ela respondeu horas depois), a gravação
     // busca no banco a última fala dele (mesmo caminho do app antigo).
@@ -12590,7 +12644,7 @@ async function _iaVarreRespostas() {
     try {
       const r = await _iaGuardaExemplo(owner, doLead.length
         ? { phone: fone, enviado: enviadas, chave: fone + '|' + lista[i].id, auto: true, lead: doLead.map(m => _iaLinha(m).replace(/^Lead: /, '')), contexto: ctx }
-        : { phone: fone, enviado: enviadas, auto: true });
+        : { phone: fone, enviado: enviadas, auto: true, ate: rajada[0].timestamp });
       if (r && r.guardado) novos++;
     } catch (e) { console.error('IA aprender sozinha:', e.message); }
     paraNovidades.push(...enviadas);
@@ -12615,6 +12669,70 @@ async function _iaMascaraDocsNaMemoria(owner) {
   });
 }
 setTimeout(() => { _soMaestro(() => _iaMascaraDocsNaMemoria(_CONTA_IA))().catch(() => {}); }, 150000);
+// 🔁 (v477) UMA VEZ: relê os últimos dias e reaprende as respostas em que ela disparou um BOT — a memória tinha
+// só a parte escrita ("Está bem") desses momentos. Leve: a lista de execuções de bot (4 colunas) e, por conversa
+// com execução, as mensagens do período; só entra o que tem "[bot: …]"; a memória é gravada UMA vez no fim.
+// Fica anotado em settings (ia_reaprende_bots::<dono>) para não repetir.
+async function _iaReaprendeBots(dias) {
+  const owner = _CONTA_IA;
+  if (!supabase) return { feito: false };
+  const K = 'ia_reaprende_bots::' + (owner || ' ');
+  try { const { data } = await supabase.from('settings').select('value').eq('key', K).maybeSingle(); if (data && data.value) return { feito: false, motivo: 'já rodou' }; } catch (_) { return { feito: false }; }
+  if (_gastoPoupando()) return { feito: false, poupanca: true };
+  if (!await _iaSugLigada(owner)) return { feito: false };
+  const quando = (ts) => { const d = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(String(ts)) ? ts : String(ts) + 'Z'); return isNaN(d) ? 0 : d.getTime(); };
+  const agora = Date.now(), desde = agora - (Number(dias) > 0 ? Number(dias) : 7) * 86400000;
+  const { data: rs } = await supabase.from('bot_runs').select('id, bot_id, contact_phone, created_at').eq('owner', owner || ' ')
+    .gte('created_at', new Date(desde).toISOString()).order('created_at', { ascending: false }).limit(1500);
+  const porFone = new Map();
+  for (const r of (rs || [])) { const f = String(r.contact_phone || '').replace(/\D/g, ''); if (!f) continue; if (!porFone.has(f)) porFone.set(f, []); porFone.get(f).push({ bot_id: r.bot_id, t: quando(r.created_at) }); }
+  const temAutor = await _colunaSentBy();
+  const fixos = await _iaTextosAutomaticos(owner), catalogo = await _iaCatalogo(owner);
+  const lote = { sujo: false }, vistas = new Set(), pcs = new Map();
+  let novos = 0, conversas = 0;
+  for (const [fone, runsDesc] of porFone) {
+    if (conversas >= 400) break;
+    if (_iaEhTeste(fone, owner)) continue;
+    conversas++;
+    const runs = runsDesc.slice().sort((a, z) => a.t - z.t);
+    try {
+      const { data: ms } = await supabase.from('messages').select('id, phone, direction, type, content, timestamp, account_id' + (temAutor ? ', sent_by' : ''))
+        .in('phone', phoneVariants(fone)).eq('owner', owner || ' ').gte('timestamp', new Date(runs[0].t - 12 * 3600000).toISOString())
+        .order('timestamp', { ascending: true }).order('id', { ascending: true }).limit(300);
+      const lista = [];
+      for (const m of (ms || [])) { // (o WhatsApp do PC, número pessoal, não ensina a IA)
+        if (!m || m.type === 'note') continue;
+        if (m.account_id) { if (!pcs.has(m.account_id)) pcs.set(m.account_id, await _ehContaPC(m.account_id)); if (pcs.get(m.account_id)) continue; }
+        lista.push(m);
+      }
+      for (const run of runs) {
+        const a = lista.findIndex(m => m.direction === 'outbound' && quando(m.timestamp) >= run.t - 2000);
+        if (a < 0) continue;
+        let ini = a; while (ini > 0 && lista[ini - 1].direction === 'outbound') ini--;
+        let fim = a; while (fim + 1 < lista.length && lista[fim + 1].direction === 'outbound') fim++;
+        const doLead = []; let j = ini - 1;
+        for (; j >= 0 && lista[j].direction === 'inbound'; j--) doLead.unshift(lista[j]);
+        if (!doLead.length) continue; // ninguém falou antes: é disparo (campanha), não resposta
+        const chave = fone + '|' + doLead[doLead.length - 1].id;
+        if (vistas.has(chave)) continue; vistas.add(chave);
+        const rajada = lista.slice(ini, fim + 1), tFim = quando(rajada[rajada.length - 1].timestamp);
+        if (agora - tFim < 2 * 60000) continue; // rajada ainda quente: a varredura normal cuida
+        const tIni = quando(doLead[doLead.length - 1].timestamp);
+        const enviadas = _iaMontaResposta(rajada, runs.filter(r => r.t >= tIni - 2000 && r.t <= tFim + 2000), fixos, catalogo, quando);
+        if (!enviadas || !enviadas.some(x => /^\[bot: /.test(x))) continue; // só o que tem bot: o resto a varredura normal já aprendeu
+        const r = await _iaGuardaExemplo(owner, { phone: fone, enviado: enviadas, chave, auto: true, _lote: lote,
+          lead: doLead.map(m => _iaLinha(m).replace(/^Lead: /, '')), contexto: lista.slice(Math.max(0, j - 3), j + 1).map(_iaLinha) });
+        if (r && r.guardado) novos++;
+      }
+    } catch (e) { console.error('IA reaprende bots:', e.message); }
+    await new Promise(r => setTimeout(r, 120)); // devagar: não disputa o banco com o atendimento
+  }
+  if (lote.sujo) await _iaMemNaFila(async () => { const mem = await _iaMemoria(owner, true); await _iaMemoriaGrava(owner, 'exemplos', mem.exemplos.map(o => JSON.stringify(o)).join('\n')); });
+  try { await supabase.from('settings').upsert({ key: K, value: JSON.stringify({ em: new Date().toISOString(), novos, conversas }), updated_at: new Date().toISOString() }, { onConflict: 'key' }); } catch (_) {}
+  console.log('🔁 IA: reaprendeu ' + novos + ' resposta(s) com bot dos últimos dias (' + conversas + ' conversa(s) olhada(s))');
+  return { feito: true, novos, conversas };
+}
+setTimeout(() => { _soMaestro(_iaReaprendeBots)().catch(() => {}); }, 240000);
 setTimeout(() => { _soMaestro(_iaVarreRespostas)().catch(() => {}); setInterval(() => { _soMaestro(_iaVarreRespostas)().catch(() => {}); }, 3 * 60000); }, 90000);
 
 // ═══════════════════════ Regra "contato errado" ═══════════════════════
@@ -16656,4 +16774,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _iaReaprendeBots, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
