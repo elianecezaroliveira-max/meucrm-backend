@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 479;
+const SERVER_VER = 480;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2810,7 +2810,56 @@ async function _pcFalha(owner, item, motivo) {
 // leitura que ainda chegue com a barra no fim é recusada, e o que já entrou sujo é limpo quando a conversa é espelhada.
 const _PC_RX_BARRA = /\s*👍[\u{1F3FB}-\u{1F3FF}]?\s*❤️?\s*😂\s*😮\s*😢\s*🙏[\u{1F3FB}-\u{1F3FF}]?\s*\+?\s*$/u;
 const _pcBarraLimpa = new Map(); // dono|fone → quando a conversa foi limpa pela última vez
-// POST /pc/espelho { nome, fone?, mensagens:[{ k, quem:'eu'|'lead', texto, ts, st? }] } — só o que o assistente leu na tela
+// 👥 (v480) GRUPO NÃO ENTRA NO FILAZ — ela (03/12, print com "o grupo Dados" e "ASCOM…" na lista): "Não quero conversa
+// de grupo". Entravam por dois caminhos: (a) ela ABRIA um grupo no WhatsApp do PC e o assistente espelhava a conversa
+// (o campo de digitar diz "Digite uma mensagem para o grupo Dados" → o nome chegava como "o grupo Dados"); (b) nos
+// AVISOS, quando o leitor não marcava o grupo, a prévia vinha "Fulano : texto". Agora o servidor recusa os dois (vale
+// também para o assistente antigo) e TIRA os grupos que já tinham entrado: só conversa interna do PC (número 0000…,
+// nunca um lead de verdade), e o contato vai para a lixeira de leads (30 dias).
+//   • sinal FORTE (o assistente avisa "grupo", ou o nome é "o grupo X"): sai mesmo com mensagens espelhadas;
+//   • sinal FRACO (só a prévia "Fulano : texto"): sai só se a conversa NÃO tem mensagem espelhada (é só um aviso).
+const _PC_RX_NOME_GRUPO = /^o grupo\s+\S/i;
+const _PC_RX_PREVIA_GRUPO = /^~?\s*(?:\+?\d[\d\s().-]{7,}|(?:\p{Lu}[\p{L}'’.-]*\s){0,3}\p{Lu}[\p{L}'’.-]*)\s:\s\S/u;
+const _pcEhGrupoPeloNome = nome => _PC_RX_NOME_GRUPO.test(String(nome || '').trim());
+const _pcPreviaDeGrupo = previa => _PC_RX_PREVIA_GRUPO.test(String(previa || '').replace(/\s+/g, ' ').trim());
+async function _pcTiraGrupoFone(owner, fone, soSemEspelho) {
+  try {
+    if (!_ehFonePcInterno(fone)) return 0; // 🔒 só conversa interna do PC — nunca um lead com telefone de verdade
+    const { data: ct } = await supabase.from('contacts').select('*').eq('phone', fone).eq('owner', owner).maybeSingle();
+    if (!ct) return 0;
+    if (soSemEspelho) { const { data: esp } = await supabase.from('messages').select('id').eq('owner', owner).eq('phone', fone).like('wamid', 'pc:%').limit(1); if (esp && esp.length) return 0; }
+    const { error } = await supabase.from('contacts').delete().eq('phone', fone).eq('owner', owner);
+    if (error) return 0;
+    try { const lixo = await _leadTrash(owner); lixo.unshift({ contact: ct, deleted_at: new Date().toISOString() }); await _leadTrashSalva(owner, lixo); } catch (e) { console.error('lixeira (grupo do PC):', e.message); }
+    await _pcLimpaAvisos(owner, [fone]);
+    console.log('👥 conversa de GRUPO do WhatsApp do PC tirada do FILAZ (na lixeira por 30 dias)');
+    return 1;
+  } catch (e) { console.error('tirar grupo do PC:', e.message); return 0; }
+}
+async function _pcTiraGrupo(owner, nome, soSemEspelho) {
+  const n0 = String(nome || '').trim(); if (!n0) return 0;
+  const fones = new Set([_pcFoneInterno(owner, n0)]);
+  try { const m = await _pcNomesDe(owner); const alvo = _pcNorma(n0); for (const f of Object.keys(m)) if (_ehFonePcInterno(f) && (m[f] === n0 || (alvo && _pcNorma(m[f]) === alvo))) fones.add(f); } catch (_) {}
+  let n = 0; for (const f of fones) n += await _pcTiraGrupoFone(owner, f, soSemEspelho);
+  return n;
+}
+// uma passada por dono (por subida do servidor): os grupos que JÁ estavam no FILAZ saem sem ela fazer nada
+const _pcGruposLimpos = new Set();
+async function _pcLimpaGrupos(owner) {
+  let n = 0;
+  try {
+    // (o número interno 0000… só existe em conversa do WhatsApp do PC sem telefone: não precisa filtrar pela conta)
+    const { data: cs } = await supabase.from('contacts').select('phone, name, last_message_preview, last_message_direction').eq('owner', owner).like('phone', '0000%').limit(400);
+    for (const c of (cs || [])) {
+      if (!_ehFonePcInterno(c.phone)) continue;
+      if (_pcEhGrupoPeloNome(c.name)) n += await _pcTiraGrupoFone(owner, c.phone, false);
+      else if (c.last_message_direction === 'inbound' && _pcPreviaDeGrupo(c.last_message_preview)) n += await _pcTiraGrupoFone(owner, c.phone, true);
+    }
+  } catch (e) { console.error('limpar grupos do PC:', e.message); }
+  return n;
+}
+function _pcLimpaGruposUmaVez(owner) { if (!owner || _pcGruposLimpos.has(owner)) return; _pcGruposLimpos.add(owner); _pcLimpaGrupos(owner).catch(() => {}); }
+// POST /pc/espelho { nome, fone?, grupo?, mensagens:[{ k, quem:'eu'|'lead', texto, ts, st? }] } — só o que o assistente leu na tela
 app.post('/pc/espelho', async (req, res) => {
   if (!_exigeLogin(req, res)) return;
   if (!supabase) return res.status(500).json({ error: 'sem banco' });
@@ -2818,6 +2867,13 @@ app.post('/pc/espelho', async (req, res) => {
     const b = req.body || {}; const owner = req.owner;
     const nome = String(b.nome || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (!nome) return res.status(400).json({ error: 'sem o nome da conversa' });
+    _pcLimpaGruposUmaVez(owner); // 👥 (v480)
+    if (b.grupo === true || _pcEhGrupoPeloNome(nome)) { // 👥 (v480) conversa de GRUPO: nada é guardado
+      let tirados = await _pcTiraGrupo(owner, nome, false);
+      const semPrefixo = nome.replace(/^o grupo\s+/i, '').trim();
+      if (semPrefixo && semPrefixo !== nome) tirados += await _pcTiraGrupo(owner, semPrefixo, true); // o mesmo grupo, que tinha entrado pelos avisos (só a prévia)
+      return res.json({ ok: true, grupo: true, novas: 0, tirados });
+    }
     const dig = String(b.fone || '').replace(/\D/g, '');
     // (v469) conversa SEM número na tela: se ela já foi JUNTADA a um lead (ou o espelho já ligou esse nome a um
     // telefone), vai para a conversa do lead; senão, o número interno de sempre. A chave de cada mensagem continua
@@ -3176,10 +3232,14 @@ app.post('/pc/avisos', async (req, res) => {
   try {
     const owner = req.owner; const b = req.body || {};
     if (!Array.isArray(b.conversas)) return res.status(400).json({ error: 'sem a lista de conversas' });
+    _pcLimpaGruposUmaVez(owner); // 👥 (v480)
     const lista = []; const vistos = new Set();
     for (const c of b.conversas.slice(0, 40)) {
       const nome = String((c && c.nome) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       if (!nome || vistos.has(nome)) continue; vistos.add(nome);
+      // 👥 (v480) grupo não vira aviso: marcado pelo assistente, nome "o grupo X", ou prévia "Fulano : texto"
+      if ((c && c.grupo === true) || _pcEhGrupoPeloNome(nome)) { await _pcTiraGrupo(owner, nome, false); continue; }
+      if (_pcPreviaDeGrupo(c && c.previa)) { await _pcTiraGrupo(owner, nome, true); continue; }
       lista.push({ nome, n: Math.max(1, Math.min(999, parseInt(c.n, 10) || 1)), previa: String(c.previa || '').replace(/\s+/g, ' ').trim().slice(0, 300) });
     }
     const antes = _pcAvisos[owner] || {}; const agora = {}; let novos = 0, lidas = 0;
@@ -16963,4 +17023,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
