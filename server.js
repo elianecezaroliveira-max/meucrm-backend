@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 477;
+const SERVER_VER = 479;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -1024,6 +1024,7 @@ async function _reacaoNaoLida(phone, owner, nome, previa) {
 // que tenha chegado no meio do caminho.
 async function _previaEnviada(owner, phone, status, req) {
   if (!supabase || !phone) return;
+  if (req) _iaPontoRespondeu(owner, phone, req).catch(() => {}); // 📊 (v478) ela respondeu: conta no placar (aparelho + havia sugestão?)
   try {
     let tinhaNaoLida = false;
     try { const { data: c } = await supabase.from('contacts').select('unread_count').eq('phone', phone).eq('owner', owner || ' ').maybeSingle(); tinhaNaoLida = !!(c && c.unread_count > 0); } catch (_) {}
@@ -10841,7 +10842,154 @@ const IA_PRE_TETO_DIA = Math.max(0, parseInt(process.env.IA_PRE_TETO_DIA || '400
 const IA_SUG_GUARDA_MS = 3 * 3600000;
 const _iaPreT = new Map(), _iaPreFila = [];
 const _iaPre = { rodando: false, dia: '', n: 0, pausaAte: 0, feitas: 0, puladas: 0 };
+// ═════════ 📈 (v478) MAIS SUGESTÕES APROVEITADAS — o que as recusadas dela mostraram (03/12) ═════════
+// Das 296 sugestões que ela não usou desde 16/11: em 123 a IA escreveu mais que o dobro do que ela mandou; em ~40
+// ela respondeu só "Está bem"/"Isso mesmo"/"Ah sim"/"Um instante"; em 27 ela retomou a conversa com /dia ou /tarde.
+// ✂️ CONFIRMAÇÃO CURTA PRIMEIRO: se nas situações parecidas ela costuma começar por uma confirmação de até 3
+// palavras, a primeira sugestão é EXATAMENTE essa confirmação (sem nome, sem reforço); o resto vira segunda opção.
+const _iaNormCurta = t => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\{nome\}/g, ' ').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+function _iaCurtaDela(exemplos) {
+  const prim = (exemplos || []).map(e => String([].concat(e.resposta || [])[0] || '').trim()).filter(Boolean);
+  if (prim.length < 3) return null;
+  const cont = {};
+  for (const x of prim) { if (/^\[(bot|rapida): /.test(x) || /^⏳/.test(x)) continue; const k = _iaNormCurta(x); if (!k || k.split(' ').length > 3) continue; (cont[k] = cont[k] || []).push(x); }
+  let melhor = null;
+  for (const k of Object.keys(cont)) {
+    const exatas = cont[k].length;
+    const comecam = prim.filter(x => { const n = _iaNormCurta(x); return n === k || n.startsWith(k + ' '); }).length;
+    if (exatas >= 2 && comecam >= Math.max(3, Math.ceil(prim.length / 2)) && (!melhor || comecam > melhor.comecam)) {
+      const freq = {}; cont[k].forEach(x => { freq[x] = (freq[x] || 0) + 1; }); // o jeito exato que ela mais usa
+      melhor = { chave: k, texto: Object.keys(freq).sort((a, z) => freq[z] - freq[a] || a.length - z.length)[0], exatas, comecam };
+    }
+  }
+  return melhor;
+}
+function _iaPoeCurtaPrimeiro(itens, curta, primeiro) {
+  if (!curta || !Array.isArray(itens) || !itens.length) return itens;
+  const item = { tipo: 'texto', texto: curta.texto };
+  const semNome = t => primeiro ? String(t || '').replace(new RegExp('\\b' + String(primeiro).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'ig'), ' ') : String(t || '');
+  const i0 = itens.findIndex(it => it.tipo === 'texto');
+  let out = itens.slice();
+  if (i0 < 0) out.unshift(item);
+  else {
+    const t = String(itens[i0].texto || ''), n = _iaNormCurta(semNome(t));
+    if (n === curta.chave) out[i0] = item;
+    else if (n.startsWith(curta.chave + ' ')) {
+      // "Está bem, Paulo! Vou digitar a proposta…" → "Está bem" + "Vou digitar a proposta…"
+      const m = /^([^,!.\n–—]+)[,!.\n–—]+\s*([\s\S]*)$/.exec(t);
+      if (!m || _iaNormCurta(semNome(m[1])) !== curta.chave) return itens; // começa igual mas sem pausa clara: fica como a IA escreveu
+      let resto = m[2].trim();
+      if (primeiro) resto = resto.replace(new RegExp('^' + String(primeiro).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[\\s,!.]*', 'i'), '');
+      resto = resto.replace(/^[\s,!.]+/, '').trim();
+      resto = resto.replace(/^[A-ZÁÉÍÓÚÂÊÔÃÕÇ][\p{L}]+[!,]\s*/u, '').trim(); // vocativo que sobrou ("Nina! …"): sai
+      if (resto.split(/\s+/).filter(Boolean).length >= 4) out.splice(i0, 1, item, Object.assign({}, itens[i0], { texto: resto.charAt(0).toUpperCase() + resto.slice(1) }));
+      else out[i0] = item; // o resto era só reforço ("Sem problemas 🙌🏼"): sai
+    } else out.unshift(item); // a IA abriu de outro jeito: a confirmação dela entra na frente, o resto continua como opção
+  }
+  let ja = false; // a confirmação aparece uma vez só
+  return out.filter(it => { if (it.tipo !== 'texto' || _iaNormCurta(it.texto) !== curta.chave) return true; if (ja) return false; ja = true; return true; });
+}
+// 📏 TAMANHO: quantas mensagens e quantas palavras ela usou nas situações parecidas (vai no pedido à IA)
+function _iaTamanhoTxt(exemplos) {
+  const pal = [], nMsgs = [];
+  for (const e of (exemplos || [])) {
+    const ts = [].concat(e.resposta || []).map(String).filter(r => !/^\[(bot|rapida): /.test(r) && !/^⏳/.test(r));
+    if (!ts.length) continue;
+    nMsgs.push(ts.length); ts.forEach(t => pal.push(t.split(/\s+/).filter(Boolean).length));
+  }
+  if (nMsgs.length < 3) return '';
+  const med = a => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const p = med(pal), n = med(nMsgs);
+  return '\n\n📏 TAMANHO DESTA RESPOSTA: nas ' + nMsgs.length + ' situações parecidas acima ela respondeu com ' + n + (n > 1 ? ' mensagens' : ' mensagem') + ' de texto de cerca de ' + p + ' palavra(s) cada. Fique nesse tamanho: no máximo '
+    + Math.max(4, Math.ceil(p * 1.5)) + ' palavras por mensagem e ' + n + (n > 1 ? ' mensagens' : ' mensagem') + ' (mais uma só se o lead perguntou mais de uma coisa). Sem o nome do lead na frente e sem frase de reforço ("Sem problemas", "Fico no aguardo", "Qualquer dúvida…") quando ela não usa isso nesses exemplos.';
+}
+// 👋 RETOMADA: a última mensagem da conversa é de OUTRO dia → ela retoma com a rápida de saudação (/dia, /tarde,
+// /noite pela hora de Brasília). Entra como primeira opção, na hora de entregar (a sugestão guardada não muda).
+function _iaComSaudacao(r, ultTs, rapidas, agoraMs) {
+  try {
+    if (!r || !Array.isArray(r.itens) || !r.itens.length || (r.explicacao && r.explicacao.despedida)) return r;
+    const agora = agoraMs || Date.now();
+    if (!ultTs || !_iaDiaBRT(ultTs) || _iaDiaBRT(ultTs) >= _iaDiaBRT(new Date(agora).toISOString())) return r; // a última mensagem é de hoje
+    const h = new Date(agora - _BRT_MS).getUTCHours();
+    const at = h < 12 ? 'dia' : h < 18 ? 'tarde' : 'noite';
+    const rp = (rapidas || []).find(x => x.atalho === at);
+    if (!rp || _iaTemLink(rp.texto)) return r;
+    const ehSaud = it => (it.tipo === 'rapida' && /^(dia|tarde|noite)$/.test(String(it.atalho))) || (it.tipo === 'texto' && /^\s*(bom dia|boa tarde|boa noite)/i.test(String(it.texto || '')));
+    if (ehSaud(r.itens[0])) return r;
+    const itens = [{ tipo: 'rapida', atalho: rp.atalho, texto: rp.texto, previa: rp.previa, anexo: rp.anexo }].concat(r.itens.filter(it => !ehSaud(it)));
+    return Object.assign({}, r, { itens, explicacao: Object.assign({}, r.explicacao || {}, { retomada: true }) });
+  } catch (_) { return r; }
+}
+// 📊 PLACAR DE VERDADE (settings ia_placar::<dono> = { 'aaaa-mm-dd': { r, pc, cel, pc_s, pc_v, pc_n, u, a } }, 60 dias).
+// O placar antigo é tirado da memória e engana: resposta repetida não é guardada de novo e o aprendizado automático
+// regrava o exemplo do cartão sem o que foi sugerido. Ela (03/12): "tem como ver se todas sem sugestão foi aberta no
+// celular?" — não dava: nada registrava o aparelho. Agora cada vez que o LEAD fala abre um "ponto"; a primeira
+// resposta dela àquele ponto conta UMA vez: r = respondidas · pc/cel = aparelho · no PC: pc_s = havia sugestão
+// pronta, pc_v = a IA não teve o que sugerir, pc_n = a sugestão não estava pronta · u = usou uma sugestão · a = usou
+// do jeito que veio. Os pontos ficam na memória do processo (um deploy zera os pendentes: esses não entram na conta).
+const _iaPontos = new Map();
+let _iaPlacarReal = null, _iaPlacarSujo = false;
+const _iaPontoK = (owner, phone) => String(owner || ' ') + '|' + String(phone || '').replace(/\D/g, '').slice(-8);
+async function _iaPlacarLe(owner) {
+  if (_iaPlacarReal) return _iaPlacarReal;
+  let o = {};
+  try { const { data } = await supabase.from('settings').select('value').eq('key', 'ia_placar::' + (owner || ' ')).maybeSingle(); o = JSON.parse((data && data.value) || '{}') || {}; } catch (_) { o = {}; }
+  _iaPlacarReal = (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+  return _iaPlacarReal;
+}
+function _iaPlacarGravaDepois(owner) {
+  if (_iaPlacarSujo) return; _iaPlacarSujo = true;
+  const t = setTimeout(async () => {
+    _iaPlacarSujo = false;
+    try {
+      const o = _iaPlacarReal || {}; const dias = Object.keys(o).sort();
+      while (dias.length > 60) delete o[dias.shift()];
+      await supabase.from('settings').upsert({ key: 'ia_placar::' + (owner || ' '), value: JSON.stringify(o), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    } catch (e) { console.error('IA placar:', e.message); }
+  }, process.env.VETRA_BANCADA === '1' ? 30 : 20000); // (junta os toques de 20 s numa gravação só)
+  try { if (t && t.unref) t.unref(); } catch (_) {}
+}
+async function _iaPlacarSoma(owner, campos) {
+  if (!supabase || !campos || !campos.length) return;
+  const o = await _iaPlacarLe(owner);
+  const d = _iaDiaBRT(new Date().toISOString());
+  const x = o[d] = o[d] || {};
+  for (const c of campos) x[c] = (x[c] || 0) + 1;
+  _iaPlacarGravaDepois(owner);
+}
+function _iaPontoAbre(owner, phone) {
+  if (String(owner || '').toLowerCase() !== _CONTA_IA || !phone) return;
+  _iaPontos.set(_iaPontoK(owner, phone), { t: Date.now(), sug: null, contado: false, usada: false });
+  if (_iaPontos.size > 3000) { const corte = Date.now() - 3 * 86400000; for (const [k, v] of _iaPontos) if (v.t < corte) _iaPontos.delete(k); }
+}
+function _iaPontoSug(owner, phone, n) { const pt = _iaPontos.get(_iaPontoK(owner, phone)); if (pt) pt.sug = { n: Number(n) || 0 }; }
+async function _iaPontoRespondeu(owner, phone, req) {
+  try {
+    if (String(owner || '').toLowerCase() !== _CONTA_IA) return;
+    const pt = _iaPontos.get(_iaPontoK(owner, phone)); if (!pt || pt.contado) return;
+    pt.contado = true;
+    const cel = _pedidoDoCelular(req);
+    await _iaPlacarSoma(owner, ['r', cel ? 'cel' : 'pc'].concat(cel ? [] : [pt.sug ? (pt.sug.n ? 'pc_s' : 'pc_v') : 'pc_n']));
+  } catch (e) { console.error('IA placar (resposta):', e.message); }
+}
+async function _iaPontoUsou(owner, phone, aceita) {
+  try {
+    const pt = _iaPontos.get(_iaPontoK(owner, phone)); if (!pt || pt.usada) return;
+    pt.usada = true;
+    await _iaPlacarSoma(owner, aceita ? ['u', 'a'] : ['u']);
+  } catch (e) { console.error('IA placar (uso):', e.message); }
+}
+async function _iaPlacarResumo(owner) {
+  try {
+    const o = await _iaPlacarLe(owner);
+    const soma = (dias) => { const corte = _iaDiaBRT(new Date(Date.now() - (dias - 1) * 86400000).toISOString()); const s = { dias, r: 0, pc: 0, cel: 0, pc_s: 0, pc_v: 0, pc_n: 0, u: 0, a: 0 };
+      for (const d of Object.keys(o)) if (d >= corte) for (const c of Object.keys(s)) if (c !== 'dias') s[c] += Number(o[d][c]) || 0;
+      s.aproveitamento_pct = s.pc_s ? Math.round(s.u / s.pc_s * 100) : null; return s; };
+    return { desde: Object.keys(o).sort()[0] || null, hoje: soma(1), dias7: soma(7), dias30: soma(30) };
+  } catch (_) { return null; }
+}
 function _iaPreAquece(owner, phone) {
+  try { _iaPontoAbre(owner, phone); } catch (_) {} // 📊 (v478) o lead falou: a próxima resposta dela entra no placar
   try {
     if (!owner || !phone || !supabase || IA_PRE_TETO_DIA <= 0) return;
     if (process.env.VETRA_BANCADA === '1' && process.env.IA_PRE_BANCADA !== '1') return; // nas bancadas antigas nada pensa sozinho (elas contam as chamadas à IA)
@@ -11080,7 +11228,7 @@ function _iaAnonima(txt, nomeLead) {
   if (primeiro && primeiro.length > 2) t = t.replace(new RegExp(primeiro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '{nome}');
   t = t.replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '{email}');
   t = t.replace(/(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}[-\s]?\d{4}/g, '{telefone}');
-  t = t.replace(/https?:\/\/\S+/g, '{link}');
+  t = _iaSemLinks(t); // (v479) todo link vira {link} — não só os que começam com http ("facta.ly/…" ficava na memória)
   return t;
 }
 // 💡 Valor e data reais NÃO entram na memória: a IA copiava "R$ 1.457,05" de um cliente
@@ -11479,7 +11627,16 @@ const _iaEhMarcador = (t) => /^\s*\[(image|imagem|document|documento|audio|áudi
 // cliente — a IA não tem como saber o certo e um link inventado/de outro cliente iria
 // para o lead errado. Qualquer mensagem com endereço (http, www, domínio) ou com o
 // marcador {link}/[link] dos exemplos é descartada inteira.
-const _iaTemLink = (t) => /https?:\/\/|www\.|\{link\}|\[link\]|\b[a-z0-9-]+\.(io|com|br|net|app|link|me)\b\/?/i.test(String(t || ''));
+// 🔗 (v479) Ela (03/12, com "facta.ly/530be955" no cartão): "Está sugerindo link, não pode sugerir link". O link
+// de aceite é único por cliente — sugerir o de um exemplo é mandar o aceite de OUTRA pessoa. A regra só conhecia
+// http(s), www e os finais io/com/br/net/app/link/me: "facta.ly/…" passava direto (na sugestão e na memória).
+// Agora é link: http(s)/www, QUALQUER "dominio.xx/caminho" e os encurtadores mesmo sem caminho.
+const _IA_LINK_CAMINHO = '\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.[a-z]{2,10}\\/[^\\s]+'; // dominio.xx/caminho
+const _IA_LINK_CURTO = '\\b[a-z0-9-]+\\.(?:io|com|br|net|app|link|me|ly|gl|cc|org|site|online|page)\\b\\/?'; // encurtador/domínio sem caminho
+const _iaTemLink = (t) => new RegExp('https?:\\/\\/|www\\.|\\{link\\}|\\[link\\]|' + _IA_LINK_CAMINHO + '|' + _IA_LINK_CURTO, 'i').test(String(t || ''));
+// troca os links de um texto por {link} (para a memória nunca guardar o link de um cliente). O domínio SEM caminho só
+// conta em minúsculas: "…o aceite.Me avise" (faltou o espaço) é texto dela, não link — não pode virar {link}.
+const _iaSemLinks = (t) => String(t || '').replace(/https?:\/\/\S+/gi, '{link}').replace(/\bwww\.\S+/gi, '{link}').replace(new RegExp(_IA_LINK_CAMINHO, 'gi'), '{link}').replace(new RegExp(_IA_LINK_CURTO, 'g'), '{link}');
 function _iaExtraiMensagens(texto) {
   const t = String(texto || '');
   const limpa = (arr) => arr.map(x => String(x || '').replace(/^\s*\[(image|imagem|document|documento)\]\s*(\[[^\]]*\])?\s*/i, '').trim()).filter(x => x && !_iaEhMarcador(x) && !_iaTemLink(x) && !_iaPareceCru(x)).slice(0, 4);
@@ -11879,7 +12036,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
   if (!treino && ult.account_id && await _ehContaPC(ult.account_id)) return { mensagens: [], definitivo: true, motivo: 'conversa do WhatsApp do PC — a IA fica de fora do número pessoal' }; // 💻 (v444)
   const chave = (owner || ' ') + '|' + phone + '|' + ult.id + '|' + ult.direction;
   const c = _iaSugCache[chave];
-  if (c && !forcar && !treino && Date.now() - c.t < IA_SUG_GUARDA_MS) return c.r; // (v455: 3 h — a chave já muda a cada mensagem nova da conversa)
+  if (c && !forcar && !treino && Date.now() - c.t < IA_SUG_GUARDA_MS) { let _rp = []; try { _rp = (await _iaCatalogo(owner)).rapidas; } catch (_) {} return _iaComSaudacao(c.r, ult.timestamp, _rp); } // (v455: 3 h — a chave já muda a cada mensagem nova da conversa)
   // 🏁 (v464) UM PEDIDO SÓ POR VEZ para o mesmo ponto da conversa: o servidor adianta a sugestão quando a mensagem
   // chega e a tela pede a mesma ao abrir — os dois ao mesmo tempo faziam DUAS chamadas à IA e podiam dar respostas
   // diferentes (uma com a leitura da foto, a outra sem). Quem chega em segundo recebe a resposta do primeiro.
@@ -12065,7 +12222,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
     const linhas = agora.map(x => { const o = _iaItemTorto(x); return o ? o : x.replace(/\{nome\}/g, primeiro || '{nome}'); });
     texto = JSON.stringify({ assunto: 'regra ensinada', porque: 'Regra que você ensinou no treino' + (regra.em ? ' em ' + String(regra.em).split('-').reverse().join('/') : '') + ': ' + (regra.motivo || 'mesma fala do lead, mesma resposta') + (depois.length ? ' — Depois, quando for a hora: ' + depois.join(' · ') : ''), mensagens: linhas });
     model = 'regra-ensinada';
-  } else ({ texto, model } = await _iaChamaGroq(sys, usrFinal, owner));
+  } else ({ texto, model } = await _iaChamaGroq(sys, usrFinal + (_fim ? '' : _iaTamanhoTxt(exemplos)), owner)); // 📏 (v478) no tamanho que ela usa
   // 🎯 filtro dos itens: rápida/bot só com momento cadastrado; texto que é de rápida/bot vira o
   // item (se tem momento) ou cai fora (era isso que fazia a IA sugerir "Qualquer dúvida me aciona…" na hora errada)
   const brutosIt = _iaExtraiItens(texto, rapidas, bots, false);
@@ -12130,8 +12287,13 @@ async function _iaSugere(owner, phone, forcar, opts) {
     else if (_fim.devolve || _fim.deus) itensSemRep = [{ tipo: 'texto', texto: (_fim.deus ? 'Amém, obrigada' : 'Obrigada') + (primeiro ? ', ' + primeiro : '') + '!' + (_fim.devolve ? ' ' + _fim.devolve.charAt(0).toUpperCase() + _fim.devolve.slice(1) + ' pra você também' : '') + ' 🙏🏼' }];
     else itensSemRep = [];
   }
-  const itens = itensSemRep.map(it => it.tipo === 'texto' && primeiro ? { ...it, texto: it.texto.replace(/\{nome\}/g, primeiro) } : it)
+  let itens = itensSemRep.map(it => it.tipo === 'texto' && primeiro ? { ...it, texto: it.texto.replace(/\{nome\}/g, primeiro) } : it)
     .map(it => it.tipo === 'texto' ? { ...it, texto: _iaSemPontoFinal(it.texto) } : it).filter(it => it.tipo !== 'texto' || it.texto); // (v454) nunca com ponto final
+  // 🔗 (v479) última barreira: texto com link NUNCA sai na sugestão (nem de regra ensinada, nem de exemplo)
+  itens = itens.filter(it => it.tipo !== 'texto' || !_iaTemLink(it.texto));
+  // ✂️ (v478) confirmação curta dela primeiro (não em regra ensinada, despedida ou pergunta do lead)
+  const _curta = (model !== 'regra-ensinada' && !_fim && !_leadPergunta && itens.length) ? _iaCurtaDela(exemplos) : null;
+  if (_curta) itens = _iaPoeCurtaPrimeiro(itens, _curta, primeiro);
   const mensagens = itens.filter(it => it.tipo === 'texto').map(it => it.texto); // app antigo: só os textos
   // 🔍 "Quero entender o porquê da sugestão": o que a IA viu e em que se baseou, para a tela mostrar
   const _cj = _iaCamposJson(texto);
@@ -12161,7 +12323,10 @@ async function _iaSugere(owner, phone, forcar, opts) {
              : 'a IA achou que não havia o que responder a esta fala (só agradecimento, encerramento, figurinha…)';
   }
   if (itens.length && !treino) _iaSugCache[chave] = { t: Date.now(), r }; // resposta vazia não fica guardada: o ↻ dela pede de novo
-  return r;
+  if (_curta) r.explicacao.confirmacao_curta = _curta.texto;
+  if (treino) return r;
+  try { if (ult.direction !== 'outbound') _iaPontoSug(owner, phone, itens.length); } catch (_) {} // 📊 (v478)
+  return _iaComSaudacao(r, ult.timestamp, rapidas); // 👋 (v478) retomando em outro dia: a saudação dela entra na frente
 }
 
 // 🧹 Limpa da memória o que já tinha sido aprendido NA CONVERSA DE TESTE. A chave de cada
@@ -12224,7 +12389,7 @@ app.get('/ia/status', async (req, res) => {
     const nov = await _iaNovidades(req.owner);
     res.json({ ligada: await _iaSugLigada(req.owner), chave: _iaTemChave(), provedores: _iaProvedores(req.owner).map(p => p.nome), model: _cfg('ia_sug_model', req.owner) || IA_SUG_MODELOS[0], cota: _iaCotaResumo(),
       memoria: { estilo: !!m.estilo, fluxo: !!m.fluxo, exemplos: m.exemplos.length, aprendidos: m.exemplos.filter(e => e.origem).length, novidades: nov.length },
-      placar: { dias7: _iaPlacar(m.exemplos, 7), dias30: _iaPlacar(m.exemplos, 30) }, bancos: _iaBancosAtuais(req.owner), fichas: _iaFichas(req.owner), fones_ignorados: String(_cfg('ia_fones_teste', req.owner) || '') });
+      placar: { dias7: _iaPlacar(m.exemplos, 7), dias30: _iaPlacar(m.exemplos, 30), real: await _iaPlacarResumo(req.owner) }, bancos: _iaBancosAtuais(req.owner), fichas: _iaFichas(req.owner), fones_ignorados: String(_cfg('ia_fones_teste', req.owner) || '') });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // 🎯 Momentos: quando cada rápida/bot pode ser sugerido pela IA
@@ -12425,6 +12590,12 @@ app.post('/ia/aprender', async (req, res) => {
   if (!_exigeLogin(req, res)) return;
   if (!supabase) return res.status(500).json({ error: 'sem banco' });
   try {
+    // 📊 (v478) placar de verdade: o cartão avisa a cada envio; "usou" = tocou numa sugestão (editando ou não)
+    try { const _b = req.body || {}; if (!_b.treino && _b.phone) {
+      await _iaPontoRespondeu(req.owner, _b.phone, req);
+      const _env = [].concat(_b.enviado || []).map(x => String(x || '').trim()).filter(Boolean), _sug = [].concat(_b.sugerido || []).map(x => String(x || '').trim());
+      if (_b.usou) await _iaPontoUsou(req.owner, _b.phone, _env.length > 0 && _env.every(t => _sug.includes(t)));
+    } } catch (_) {}
     const r = await _iaGuardaExemplo(req.owner, req.body || {});
     if (r.erro) return res.status(400).json({ error: r.erro });
     res.json(r);
@@ -12669,6 +12840,23 @@ async function _iaMascaraDocsNaMemoria(owner) {
   });
 }
 setTimeout(() => { _soMaestro(() => _iaMascaraDocsNaMemoria(_CONTA_IA))().catch(() => {}); }, 150000);
+// 🧹 (v479) links que JÁ estavam nos exemplos (aceites de clientes antigos, sem "http") viram {link} — uma
+// passada na fila da memória a cada subida; depois da primeira não acha mais nada e não grava
+async function _iaMascaraLinksNaMemoria(owner) {
+  return _iaMemNaFila(async () => {
+    const mem = await _iaMemoria(owner, true);
+    let n = 0;
+    for (const e of mem.exemplos) for (const c of ['lead', 'resposta', 'sugerido', 'contexto']) {
+      if (!e[c]) continue;
+      const antes = JSON.stringify(e[c]);
+      e[c] = [].concat(e[c]).map(x => { const s = String(x || ''); return /\{link\}|\[link\]/.test(s) && !_iaTemLink(s.replace(/\{link\}|\[link\]/g, ' ')) ? s : _iaSemLinks(s); });
+      if (JSON.stringify(e[c]) !== antes) n++;
+    }
+    if (n) { await _iaMemoriaGrava(owner, 'exemplos', mem.exemplos.map(o => JSON.stringify(o)).join('\n')); console.log('🧹 IA: ' + n + ' trecho(s) com link mascarado(s) na memória de ' + owner); }
+    return n;
+  });
+}
+setTimeout(() => { _soMaestro(() => _iaMascaraLinksNaMemoria(_CONTA_IA))().catch(() => {}); }, 170000);
 // 🔁 (v477) UMA VEZ: relê os últimos dias e reaprende as respostas em que ela disparou um BOT — a memória tinha
 // só a parte escrita ("Está bem") desses momentos. Leve: a lista de execuções de bot (4 colunas) e, por conversa
 // com execução, as mensagens do período; só entra o que tem "[bot: …]"; a memória é gravada UMA vez no fim.
@@ -13309,6 +13497,7 @@ app.post('/bots/:id/start', async (req,res) => {
   // confirma que o bot é do dono
   const { data: own } = await supabase.from('bots').select('id').eq('id',req.params.id).eq('owner', req.owner || ' ').maybeSingle();
   if (!own) return res.status(404).json({error:'Bot não encontrado'});
+  _iaPontoRespondeu(req.owner, phone, req).catch(() => {}); // 📊 (v478) responder disparando um bot também conta
   const run = await startBot(req.params.id, phone, account_id, req.owner, true, true); // manual no chat: herda o número da conversa; responde na hora
   if (!run) return res.status(500).json({error:'Erro ao iniciar bot (verifique se o fluxo tem nó Início)'});
   res.json({success:true, run_id:run.id});
@@ -16774,4 +16963,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _iaReaprendeBots, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
