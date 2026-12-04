@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 480;
+const SERVER_VER = 481;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2816,8 +2816,10 @@ const _pcBarraLimpa = new Map(); // dono|fone → quando a conversa foi limpa pe
 // AVISOS, quando o leitor não marcava o grupo, a prévia vinha "Fulano : texto". Agora o servidor recusa os dois (vale
 // também para o assistente antigo) e TIRA os grupos que já tinham entrado: só conversa interna do PC (número 0000…,
 // nunca um lead de verdade), e o contato vai para a lixeira de leads (30 dias).
-//   • sinal FORTE (o assistente avisa "grupo", ou o nome é "o grupo X"): sai mesmo com mensagens espelhadas;
-//   • sinal FRACO (só a prévia "Fulano : texto"): sai só se a conversa NÃO tem mensagem espelhada (é só um aviso).
+//   • só vale sinal FORTE: o assistente avisa "grupo", ou o nome é "o grupo X".
+// ⚠️ (v481) A prévia "Fulano : texto" NÃO é sinal de grupo — erro meu na v480. "ASCOM AMF PROMOTORA" não é um grupo:
+// é uma conversa de pessoa (empresa) em que cada atendente ASSINA a mensagem ("Hillary Araujo :" + o texto). Com a
+// regra da prévia, os avisos dessa conversa eram jogados fora. A regra saiu daqui e do assistente (2.17).
 const _PC_RX_NOME_GRUPO = /^o grupo\s+\S/i;
 const _PC_RX_PREVIA_GRUPO = /^~?\s*(?:\+?\d[\d\s().-]{7,}|(?:\p{Lu}[\p{L}'’.-]*\s){0,3}\p{Lu}[\p{L}'’.-]*)\s:\s\S/u;
 const _pcEhGrupoPeloNome = nome => _PC_RX_NOME_GRUPO.test(String(nome || '').trim());
@@ -2853,12 +2855,29 @@ async function _pcLimpaGrupos(owner) {
     for (const c of (cs || [])) {
       if (!_ehFonePcInterno(c.phone)) continue;
       if (_pcEhGrupoPeloNome(c.name)) n += await _pcTiraGrupoFone(owner, c.phone, false);
-      else if (c.last_message_direction === 'inbound' && _pcPreviaDeGrupo(c.last_message_preview)) n += await _pcTiraGrupoFone(owner, c.phone, true);
     }
   } catch (e) { console.error('limpar grupos do PC:', e.message); }
   return n;
 }
-function _pcLimpaGruposUmaVez(owner) { if (!owner || _pcGruposLimpos.has(owner)) return; _pcGruposLimpos.add(owner); _pcLimpaGrupos(owner).catch(() => {}); }
+function _pcLimpaGruposUmaVez(owner) { if (!owner || _pcGruposLimpos.has(owner)) return; _pcGruposLimpos.add(owner); _pcLimpaGrupos(owner).catch(() => {}); _pcLimpaReacoesFalsas(owner).catch(() => {}); }
+// ❤️ (v481) REAÇÃO NÃO É MENSAGEM — ela (04/12, print): 'Reagiu com ❤️ a: "Obrigada 🙏🏼"' apareceu como um BALÃO do
+// cliente, com "1 mensagem não lida" — "Está errado". No WhatsApp do PC a reação chega pelos avisos (é a prévia da
+// lista de conversas) e era guardada como se o cliente tivesse escrito aquilo. Agora vale o mesmo das conversas da
+// API: a reação vai PARA A MENSAGEM que recebeu (se ela está no FILAZ), a lista mostra "Reagiu com ❤️ a: …" e a
+// conversa fica não lida — sem balão. Os balões de reação que já tinham entrado saem (eram só prévias de aviso).
+function _pcReacaoDaPrevia(previa) {
+  const t = String(previa || '').replace(/\s+/g, ' ').trim();
+  const m = /^(?:Reagiu com|Reacted(?: with)?)\s+(\S{1,14})\s+(?:a|to):\s*(.*)$/i.exec(t);
+  if (!m) return null;
+  return { emoji: m[1], trecho: m[2].replace(/^["“”'‘’]+|["“”'‘’]+$/g, '').trim().slice(0, 80) };
+}
+async function _pcLimpaReacoesFalsas(owner, fone) {
+  try {
+    let q = supabase.from('messages').delete().eq('owner', owner).like('wamid', 'pcav:%').like('content', 'Reagiu com %');
+    if (fone) q = q.eq('phone', fone);
+    await q;
+  } catch (e) { console.error('limpar reações-balão do PC:', e.message); }
+}
 // POST /pc/espelho { nome, fone?, grupo?, mensagens:[{ k, quem:'eu'|'lead', texto, ts, st? }] } — só o que o assistente leu na tela
 app.post('/pc/espelho', async (req, res) => {
   if (!_exigeLogin(req, res)) return;
@@ -2869,9 +2888,7 @@ app.post('/pc/espelho', async (req, res) => {
     if (!nome) return res.status(400).json({ error: 'sem o nome da conversa' });
     _pcLimpaGruposUmaVez(owner); // 👥 (v480)
     if (b.grupo === true || _pcEhGrupoPeloNome(nome)) { // 👥 (v480) conversa de GRUPO: nada é guardado
-      let tirados = await _pcTiraGrupo(owner, nome, false);
-      const semPrefixo = nome.replace(/^o grupo\s+/i, '').trim();
-      if (semPrefixo && semPrefixo !== nome) tirados += await _pcTiraGrupo(owner, semPrefixo, true); // o mesmo grupo, que tinha entrado pelos avisos (só a prévia)
+      const tirados = await _pcTiraGrupo(owner, nome, false); // (só a conversa com este nome exato, "o grupo X" — nunca a de uma pessoa chamada "X")
       return res.json({ ok: true, grupo: true, novas: 0, tirados });
     }
     const dig = String(b.fone || '').replace(/\D/g, '');
@@ -3239,7 +3256,6 @@ app.post('/pc/avisos', async (req, res) => {
       if (!nome || vistos.has(nome)) continue; vistos.add(nome);
       // 👥 (v480) grupo não vira aviso: marcado pelo assistente, nome "o grupo X", ou prévia "Fulano : texto"
       if ((c && c.grupo === true) || _pcEhGrupoPeloNome(nome)) { await _pcTiraGrupo(owner, nome, false); continue; }
-      if (_pcPreviaDeGrupo(c && c.previa)) { await _pcTiraGrupo(owner, nome, true); continue; }
       lista.push({ nome, n: Math.max(1, Math.min(999, parseInt(c.n, 10) || 1)), previa: String(c.previa || '').replace(/\s+/g, ' ').trim().slice(0, 300) });
     }
     const antes = _pcAvisos[owner] || {}; const agora = {}; let novos = 0, lidas = 0;
@@ -3249,6 +3265,28 @@ app.post('/pc/avisos', async (req, res) => {
       if (antes[c.nome] === chave) continue; // nada mudou nesta conversa
       const phone = await _pcFoneDoNome(owner, c.nome);
       await _pcNomeGuarda(owner, phone, c.nome);
+      // ❤️ (v481) reação: vai para a mensagem que recebeu, a lista mostra "Reagiu com…" e fica não lida — sem balão
+      const _rea = _pcReacaoDaPrevia(c.previa);
+      if (_rea) {
+        const tsR = new Date().toISOString();
+        const previaR = 'Reagiu com ' + _rea.emoji + ' a: ' + (_rea.trecho || 'sua mensagem');
+        await _pcLimpaReacoesFalsas(owner, phone);
+        const { data: ctR } = await supabase.from('contacts').select('phone, unread_count, first_unread_at, last_message_preview, last_message_direction').eq('phone', phone).eq('owner', owner).maybeSingle();
+        if (ctR && ctR.last_message_preview === previaR && ctR.last_message_direction === 'inbound') continue; // já está (o servidor reiniciou e o aviso veio de novo)
+        try {
+          const base = _rea.trecho.replace(/(…|\.\.\.)$/, '').trim();
+          if (base) {
+            const { data: ultR } = await supabase.from('messages').select('id, content, direction').eq('owner', owner).eq('phone', phone).order('timestamp', { ascending: false }).order('id', { ascending: false }).limit(40);
+            const alvoR = (ultR || []).find(m => m.direction === 'outbound' && String(m.content || '').replace(/\s+/g, ' ').trim().startsWith(base));
+            if (alvoR) await supabase.from('messages').update({ reaction: _rea.emoji, reaction_by: 'contact' }).eq('id', alvoR.id).eq('owner', owner);
+          }
+        } catch (_) {}
+        const camposR = { last_message_at: tsR, last_message_preview: previaR, last_message_direction: 'inbound', last_message_status: null, unread_count: c.n, first_unread_at: (ctR && ctR.unread_count > 0 && ctR.first_unread_at) ? ctR.first_unread_at : tsR };
+        if (!ctR) await supabase.from('contacts').upsert(Object.assign({ phone, name: c.nome, owner, account_id: conta }, camposR), { onConflict: 'owner,phone' });
+        else await supabase.from('contacts').update(camposR).eq('phone', phone).eq('owner', owner);
+        novos++;
+        continue;
+      }
       const texto = c.previa || 'Mensagem nova no WhatsApp do PC';
       const wamid = 'pcav:' + _pcSha(owner + '|' + phone + '|' + texto);
       // já está no FILAZ? a mesma prévia (servidor reiniciou) ou a mensagem inteira (a conversa já foi espelhada)
