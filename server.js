@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 483;
+const SERVER_VER = 484;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -3866,6 +3866,75 @@ function _videoParaMeta(buf) {
   });
 }
 
+// 🖼️ (v484) FOTO QUE A META RECUSA DEPOIS DE ENVIADA. Ela (09/12, print "Falha no envio"): "Erro na foto" — "Image is
+// invalid. Please check the image properties; supported are JPG/JPEG, RGB/RGBA, 8 bit/channels, PNG, RGB/RGBA, up to
+// 8 bit/channel… (código 131053)". A Meta ACEITA o arquivo na subida e só recusa na entrega: print de iPhone é PNG de
+// 16 bits por canal; há PNG de paleta/cinza, JPEG em CMYK ou 12 bits, e arquivo com a extensão trocada (PNG chamado
+// .jpg, HEIC chamado .jpg). Aqui o servidor OLHA o cabeçalho do arquivo antes de subir:
+//   • PNG RGB/RGBA de 8 bits e JPEG comum → vão como vieram (nem um byte muda);
+//   • PNG de 16 bits, paleta ou cinza → o mesmo PNG em RGB/RGBA de 8 bits (sem perda visível);
+//   • JPEG em CMYK ou com mais de 8 bits → JPEG comum;
+//   • rótulo trocado (PNG dito JPEG e vice-versa) → só corrige o rótulo; "JPG/PNG" que é outra coisa → vira JPEG.
+// Se a conversão falhar, vai o original, como sempre foi.
+function _imagemProblemaMeta(buf, mime) {
+  try {
+    if (!buf || buf.length < 32) return null;
+    const m = String(mime || '').split(';')[0].trim().toLowerCase();
+    const ehPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
+    const ehJpg = buf[0] === 0xFF && buf[1] === 0xD8;
+    if (ehPng) {
+      const prof = buf[24], tipo = buf[25]; // IHDR: bits por canal e tipo de cor (2 = RGB, 6 = RGBA)
+      if (prof === 8 && (tipo === 2 || tipo === 6)) return m === 'image/png' ? null : { motivo: 'PNG com outro rótulo (' + m + ')', rotulo: 'image/png', ext: '.png' };
+      return { motivo: 'PNG de ' + prof + ' bits, tipo de cor ' + tipo, saida: 'png', alfa: tipo === 3 || tipo === 4 || tipo === 6 };
+    }
+    if (ehJpg) {
+      let i = 2;
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xFF) { i++; continue; }
+        const mk = buf[i + 1];
+        if (mk === 0xFF) { i++; continue; }
+        if (mk === 0xD8 || mk === 0x01 || (mk >= 0xD0 && mk <= 0xD7)) { i += 2; continue; }
+        if (mk === 0xDA || mk === 0xD9) break;
+        const len = buf.readUInt16BE(i + 2);
+        if (mk >= 0xC0 && mk <= 0xCF && mk !== 0xC4 && mk !== 0xC8 && mk !== 0xCC) { // SOF: bits e nº de canais
+          const prec = buf[i + 4], canais = buf[i + 9];
+          if (prec !== 8 || canais === 4) return { motivo: 'JPEG de ' + prec + ' bits com ' + canais + ' canais', saida: 'jpg' };
+          break;
+        }
+        i += 2 + Math.max(2, len);
+      }
+      return (m === 'image/jpeg' || m === 'image/jpg') ? null : { motivo: 'JPEG com outro rótulo (' + m + ')', rotulo: 'image/jpeg', ext: '.jpg' };
+    }
+    const ehWebp = buf.slice(0, 4).toString('latin1') === 'RIFF' && buf.slice(8, 12).toString('latin1') === 'WEBP';
+    const ehGif = buf.slice(0, 3).toString('latin1') === 'GIF';
+    if (ehWebp || ehGif) return null; // (como sempre foi)
+    if (/^image\/(jpe?g|png|heic|heif|avif|bmp|x-ms-bmp|tiff?)$/.test(m)) return { motivo: 'não é JPG nem PNG de verdade (' + m + ')', saida: 'jpg' };
+    return null;
+  } catch (_) { return null; }
+}
+async function _imagemParaMeta(buf, mime) {
+  const pr = _imagemProblemaMeta(buf, mime);
+  if (!pr) return null;
+  if (pr.rotulo) return { buf, mime: pr.rotulo, ext: pr.ext, motivo: pr.motivo };
+  if (!_ffmpeg) throw new Error('conversor indisponível no servidor');
+  const os = require('os'), fs = require('fs'), path = require('path'), { execFile } = require('child_process');
+  const bin = require('@ffmpeg-installer/ffmpeg').path;
+  const inFile = path.join(os.tmpdir(), 'imeta_' + Date.now() + '_' + Math.random().toString(36).slice(2));
+  const png = pr.saida === 'png';
+  const outFile = inFile + (png ? '.png' : '.jpg');
+  try {
+    fs.writeFileSync(inFile, buf);
+    const args = png
+      ? ['-y', '-hide_banner', '-i', inFile, '-frames:v', '1', '-pix_fmt', pr.alfa ? 'rgba' : 'rgb24', '-c:v', 'png', '-f', 'image2', outFile]
+      : ['-y', '-hide_banner', '-i', inFile, '-frames:v', '1', '-pix_fmt', 'yuvj420p', '-q:v', '2', '-c:v', 'mjpeg', '-f', 'image2', outFile];
+    await new Promise((ok, ruim) => execFile(bin, args, { maxBuffer: 8 * 1024 * 1024, timeout: 60000 }, (err, so, se) => err ? ruim(new Error(String(se || err.message || '').split('\n').map(s => s.trim()).filter(Boolean).slice(-1)[0] || 'ffmpeg falhou')) : ok()));
+    const out = fs.readFileSync(outFile);
+    const novoMime = png ? 'image/png' : 'image/jpeg';
+    if (!out.length || _imagemProblemaMeta(out, novoMime)) throw new Error('a imagem convertida não ficou no formato esperado');
+    return { buf: out, mime: novoMime, ext: png ? '.png' : '.jpg', motivo: pr.motivo };
+  } finally { try { fs.unlinkSync(inFile); } catch (_) {} try { fs.unlinkSync(outFile); } catch (_) {} }
+}
+
 // ── Enviar mídia (imagem, PDF, vídeo, etc.) ──
 app.post("/send-media", async (req, res) => {
   if (!_exigeLogin(req, res)) return;
@@ -4018,6 +4087,17 @@ app.post("/send-media", async (req, res) => {
       }
       if (fileBuf.length > 16 * 1024 * 1024)
         return res.status(422).json({ error: "O vídeo ficou com " + (fileBuf.length / 1048576).toFixed(1).replace('.', ',') + " MB depois de convertido — o WhatsApp oficial aceita vídeo de até 16 MB. Envie um vídeo mais curto." });
+    }
+    // 🖼️ (v484) foto fora do que a Meta entrega (PNG de 16 bits do print do iPhone, paleta, CMYK, extensão trocada) → ajusta antes
+    if (baseMime.startsWith("image/")) {
+      try {
+        const _img = await _imagemParaMeta(fileBuf, baseMime);
+        if (_img) {
+          fileBuf = _img.buf; sendMime = _img.mime;
+          sendName = String(fileName).replace(/\.[^.]+$/, "") + _img.ext;
+          console.log(`Imagem ajustada para a Meta (${_img.motivo}) → ${_img.mime}, ${fileBuf.length} bytes`);
+        }
+      } catch (imgErr) { console.error("Ajuste de imagem (Meta) falhou, enviando a original:", imgErr.message); }
     }
 
     // 1. Faz upload da mídia para a Meta
