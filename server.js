@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 481;
+const SERVER_VER = 482;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -1118,10 +1118,43 @@ async function _esperaEnvioDoBot(wamid, ms) {
   delete _statusEsperas[wamid];
   return true;
 }
+// ⚠️ (v482) MENSAGEM QUE ELA ENVIOU E FALHOU → A CONVERSA FICA NÃO LIDA. Ela (08/12, print: duas mensagens das 09:02
+// com ⚠ numa conversa do WhatsApp do PC, sem bolinha na lista): "quando uma mensagem que eu envio dá erro, você não pode
+// marcar a mensagem como lida… quando dá o erro você tem que marcar como não lida, porque senão vai passar batido".
+// Enviar marca a conversa como lida (ela respondeu); o erro chega DEPOIS — segundos pela Meta, 90 s pelo WhatsApp do
+// PC — e a conversa ficava "lida" com a mensagem sem sair. Agora, quando a mensagem enviada À MÃO (por ela ou pela
+// equipe) vira "falhou", a conversa volta a ficar não lida, com a faixa na mensagem que falhou.
+// Falha de bot/gotejamento NÃO entra aqui (são centenas em campanha; têm o aviso e a pausa por número).
+async function _falhaViraNaoLida(msg, depois) {
+  try {
+    if (!supabase || !msg || !msg.phone || !msg.owner) return;
+    if (!(msg.sent_by || /^pcenv:/.test(String(msg.wamid || '')))) return; // só envio manual
+    const owner = msg.owner, phone = msg.phone;
+    const chave = (owner || ' ') + '|' + phone;
+    const anterior = _filaUnread[chave] || Promise.resolve();
+    const agora = anterior.catch(() => {}).then(async () => {
+      try {
+        if (depois) { // (segunda conferida) só vale se a mensagem CONTINUA falhada e é a última coisa da conversa
+          const { data: m2 } = await supabase.from('messages').select('status').eq('id', msg.id).maybeSingle();
+          if (!m2 || m2.status !== 'failed') return;
+        }
+        const { data: c } = await supabase.from('contacts').select('unread_count, last_message_status, last_message_direction').eq('phone', phone).eq('owner', owner).maybeSingle();
+        if (!c || (c.unread_count || 0) > 0) return; // já está não lida (o lead falou, ou outra falha): não mexe
+        if (depois && !(c.last_message_direction === 'outbound' && c.last_message_status === 'failed')) return;
+        await supabase.from('contacts').update({ unread_count: 1, first_unread_at: msg.timestamp || new Date().toISOString() }).eq('phone', phone).eq('owner', owner);
+      } catch (e) { console.error('Falha → não lida:', e.message); }
+    });
+    _filaUnread[chave] = agora;
+    await agora;
+    if (_filaUnread[chave] === agora) delete _filaUnread[chave];
+    // o "lida" do envio pode ser gravado um instante DEPOIS do erro (os dois correm juntos): confere de novo
+    if (!depois) { const t = setTimeout(() => { _falhaViraNaoLida(msg, true).catch(() => {}); }, process.env.VETRA_BANCADA === '1' ? 400 : 4000); try { if (t.unref) t.unref(); } catch (_) {} }
+  } catch (e) { console.error('Falha → não lida:', e.message); }
+}
 async function updateMsgStatus(wamid, upd) {
   if (!supabase || !wamid || !upd?.status) return;
   // Tique de entrega/leitura vale SÓ para mensagem enviada por mim (outbound)
-  if (upd.status === 'failed') { const { data: fal } = await supabase.from('messages').update(upd).eq('wamid', wamid).eq('direction', 'outbound').select('id, phone, wamid, owner, account_id'); for (const f of (fal || [])) _vigiaFalha(f.owner, f.account_id, upd.error_info).catch(() => {}); _mirrorContactStatus(wamid, 'failed'); _avisaEsperaStatus(wamid, 'failed'); return; }
+  if (upd.status === 'failed') { const { data: fal } = await supabase.from('messages').update(upd).eq('wamid', wamid).eq('direction', 'outbound').select('*'); for (const f of (fal || [])) _vigiaFalha(f.owner, f.account_id, upd.error_info).catch(() => {}); await _mirrorContactStatus(wamid, 'failed'); for (const f of (fal || [])) _falhaViraNaoLida(f).catch(() => {}); /* ⚠️ (v482) */ _avisaEsperaStatus(wamid, 'failed'); return; }
   const rank = _ST_RANK[upd.status];
   if (rank === undefined) return;
   const lower = Object.keys(_ST_RANK).filter(s => _ST_RANK[s] < rank);
@@ -2802,6 +2835,8 @@ async function _pcFalha(owner, item, motivo) {
   l.splice(i, 1);
   try { await supabase.from('messages').update({ status: 'failed', error_info: motivo }).eq('wamid', item.id).eq('owner', owner); } catch (_) {}
   try { await supabase.from('contacts').update({ last_message_status: 'failed' }).eq('phone', item.phone).eq('owner', owner).eq('last_message_direction', 'outbound'); } catch (_) {}
+  // ⚠️ (v482) não saiu pelo WhatsApp do PC: a conversa volta a ficar NÃO LIDA (senão passa batido)
+  try { const { data: mf } = await supabase.from('messages').select('*').eq('wamid', item.id).eq('owner', owner).limit(1).maybeSingle(); await _falhaViraNaoLida(mf || { id: null, phone: item.phone, owner, wamid: item.id, timestamp: new Date().toISOString() }); } catch (_) {}
   return true;
 }
 // 🧹 (v461) BARRA DE REAÇÕES NO TEXTO — ela (26/11, print): no FILAZ a mensagem do WhatsApp do PC apareceu DUAS vezes, uma
