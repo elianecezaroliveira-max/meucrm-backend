@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 482;
+const SERVER_VER = 483;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -3822,6 +3822,50 @@ function convertVideoToMp4(buf) {
   });
 }
 
+// 🎬 (v483) VÍDEO DO IPHONE PELA API DA META. Ela (09/12, print do celular): "Vídeo não envia no celular" — o aviso era
+// "A Meta recusou: (#100) Param file must be a file with one of the following types… Received file of type
+// 'video/quicktime'". O iPhone grava .MOV (video/quicktime) e a Meta só aceita video/mp4 e video/3gpp — e, dentro do
+// MP4, só H.264 + AAC. Pelo QR o .MOV já era convertido (convertVideoToMp4); pela API oficial ia como veio.
+// Aqui: olha o que tem dentro do arquivo; se já é H.264 (+AAC ou sem som), só troca a "caixa" para MP4 (instantâneo,
+// sem perder qualidade); se é HEVC/outro (iPhone em "Alta eficiência"), recodifica para H.264 + AAC (no máximo 1280 px
+// no lado maior, para caber nos 16 MB da Meta). Se a troca de caixa falhar, recodifica.
+function _videoParaMeta(buf) {
+  return new Promise((resolve, reject) => {
+    if (!_ffmpeg) return reject(new Error('conversor de vídeo indisponível no servidor'));
+    const os = require('os'), fs = require('fs'), path = require('path'), { execFile } = require('child_process');
+    let bin; try { bin = require('@ffmpeg-installer/ffmpeg').path; } catch (e) { return reject(new Error('conversor de vídeo indisponível no servidor')); }
+    const inFile = path.join(os.tmpdir(), 'vmeta_' + Date.now() + '_' + Math.random().toString(36).slice(2));
+    const outFile = inFile + '.mp4';
+    const cleanup = () => { try { fs.unlinkSync(inFile); } catch (_) {} try { fs.unlinkSync(outFile); } catch (_) {} };
+    const roda = (args) => new Promise((ok, ruim) => execFile(bin, args, { maxBuffer: 16 * 1024 * 1024, timeout: 150000 }, (err, so, se) => {
+      if (err) return ruim(new Error(String(se || err.message || '').split('\n').map(s => s.trim()).filter(Boolean).slice(-1)[0] || 'ffmpeg falhou'));
+      ok();
+    }));
+    const saida = () => { const out = fs.readFileSync(outFile); if (!out.length) throw new Error('o vídeo convertido saiu vazio'); return out; };
+    (async () => {
+      try {
+        fs.writeFileSync(inFile, buf);
+        const info = await new Promise(r => execFile(bin, ['-hide_banner', '-i', inFile], { maxBuffer: 4 * 1024 * 1024, timeout: 30000 }, (err, so, se) => r(String(se || ''))));
+        if (!/Video:/i.test(info)) throw new Error('não reconheci este arquivo como vídeo');
+        const vOk = /Video:\s*h264/i.test(info) && /yuvj?420p/i.test(info);
+        const aOk = !/Audio:/i.test(info) || /Audio:\s*aac/i.test(info);
+        const mapa = ['-map', '0:v:0', '-map', '0:a:0?'];
+        let out = null;
+        if (vOk && aOk) {
+          try { await roda(['-y', '-hide_banner', '-i', inFile, ...mapa, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', outFile]); out = saida(); }
+          catch (e) { console.error('Vídeo (Meta): troca de caixa falhou, recodificando:', e.message); out = null; }
+        }
+        if (!out) {
+          await roda(['-y', '-hide_banner', '-i', inFile, ...mapa, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p',
+            '-vf', "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))'", '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', '-f', 'mp4', outFile]);
+          out = saida();
+        }
+        cleanup(); resolve(out);
+      } catch (e) { cleanup(); reject(e); }
+    })();
+  });
+}
+
 // ── Enviar mídia (imagem, PDF, vídeo, etc.) ──
 app.post("/send-media", async (req, res) => {
   if (!_exigeLogin(req, res)) return;
@@ -3960,6 +4004,20 @@ app.post("/send-media", async (req, res) => {
       } catch (convErr) {
         console.error("Conversão de áudio falhou, enviando original:", convErr.message);
       }
+    }
+    // 🎬 (v483) vídeo que não é MP4/3GP (o .MOV do iPhone chega como video/quicktime) → MP4 (H.264 + AAC), o que a Meta aceita
+    if (baseMime.startsWith("video/") && !["video/mp4", "video/3gpp"].includes(baseMime)) {
+      try {
+        fileBuf = await _videoParaMeta(fileBuf);
+        sendMime = "video/mp4";
+        sendName = String(fileName).replace(/\.[^.]+$/, "") + ".mp4";
+        console.log(`Vídeo ${baseMime} convertido para MP4 (${fileBuf.length} bytes)`);
+      } catch (convErr) {
+        console.error("Conversão de vídeo (Meta) falhou:", convErr.message);
+        return res.status(422).json({ error: "Não consegui converter este vídeo para MP4 (o formato que o WhatsApp aceita): " + convErr.message + ". Tente de novo ou envie outro vídeo." });
+      }
+      if (fileBuf.length > 16 * 1024 * 1024)
+        return res.status(422).json({ error: "O vídeo ficou com " + (fileBuf.length / 1048576).toFixed(1).replace('.', ',') + " MB depois de convertido — o WhatsApp oficial aceita vídeo de até 16 MB. Envie um vídeo mais curto." });
     }
 
     // 1. Faz upload da mídia para a Meta
