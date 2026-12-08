@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 484;
+const SERVER_VER = 485;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -1124,11 +1124,36 @@ async function _esperaEnvioDoBot(wamid, ms) {
 // Enviar marca a conversa como lida (ela respondeu); o erro chega DEPOIS — segundos pela Meta, 90 s pelo WhatsApp do
 // PC — e a conversa ficava "lida" com a mensagem sem sair. Agora, quando a mensagem enviada À MÃO (por ela ou pela
 // equipe) vira "falhou", a conversa volta a ficar não lida, com a faixa na mensagem que falhou.
-// Falha de bot/gotejamento NÃO entra aqui (são centenas em campanha; têm o aviso e a pausa por número).
+// 🤖 (v485) FALHA DE BOT TAMBÉM CONTA — quando a conversa é de verdade. Ela (09/12, print: mensagem do bot das 14:04 com ⚠,
+// logo depois de o lead escrever, e a conversa sem bolinha): "O bot deu erro no envio e parece que não marcou como não
+// lida". Na v482 toda falha de bot ficava de fora (em campanha são centenas). Agora a falha de bot deixa a conversa
+// não lida quando:  (a) o bot foi disparado (ou retomado) À MÃO por ela para este lead nas últimas 12 h; ou
+//                   (b) o lead falou nesta conversa nas últimas 24 h (é uma conversa em andamento).
+// Campanha/gotejamento para quem não respondeu continua de fora (tem o aviso e a pausa por número).
+// Vale para os dois jeitos de o bot falhar: recusa na hora (_recordBotFail) e recibo "failed" que chega depois.
+const _botManualEm = new Map(); // dono|telefone → quando um bot foi disparado/retomado à mão para este lead
+function _botManualMarca(owner, phone) {
+  try {
+    _botManualEm.set(String(owner || '') + '|' + String(phone || ''), Date.now());
+    if (_botManualEm.size > 3000) for (const [k, v] of _botManualEm) if (Date.now() - v > 24 * 3600000) _botManualEm.delete(k);
+  } catch (_) {}
+}
+async function _falhaDeBotImporta(owner, phone, quando) {
+  try {
+    const t = _botManualEm.get(String(owner || '') + '|' + String(phone || ''));
+    if (t && Date.now() - t < 12 * 3600000) return true;
+    if (!supabase) return false;
+    const ref = new Date(quando || Date.now()).getTime() || Date.now();
+    const { data } = await supabase.from('messages').select('timestamp').eq('owner', owner).eq('phone', phone).eq('direction', 'inbound')
+      .gte('timestamp', new Date(ref - 24 * 3600000).toISOString()).order('timestamp', { ascending: false }).limit(1);
+    return !!(data && data.length);
+  } catch (_) { return false; }
+}
 async function _falhaViraNaoLida(msg, depois) {
   try {
     if (!supabase || !msg || !msg.phone || !msg.owner) return;
-    if (!(msg.sent_by || /^pcenv:/.test(String(msg.wamid || '')))) return; // só envio manual
+    const _manual = !!(msg.sent_by || /^pcenv:/.test(String(msg.wamid || '')));
+    if (!_manual && !depois && !(await _falhaDeBotImporta(msg.owner, msg.phone, msg.timestamp))) return; // (v485) bot: só em conversa de verdade
     const owner = msg.owner, phone = msg.phone;
     const chave = (owner || ' ') + '|' + phone;
     const anterior = _filaUnread[chave] || Promise.resolve();
@@ -1148,7 +1173,7 @@ async function _falhaViraNaoLida(msg, depois) {
     await agora;
     if (_filaUnread[chave] === agora) delete _filaUnread[chave];
     // o "lida" do envio pode ser gravado um instante DEPOIS do erro (os dois correm juntos): confere de novo
-    if (!depois) { const t = setTimeout(() => { _falhaViraNaoLida(msg, true).catch(() => {}); }, process.env.VETRA_BANCADA === '1' ? 400 : 4000); try { if (t.unref) t.unref(); } catch (_) {} }
+    if (!depois && !msg._semSegunda) { const t = setTimeout(() => { _falhaViraNaoLida(msg, true).catch(() => {}); }, process.env.VETRA_BANCADA === '1' ? 400 : 4000); try { if (t.unref) t.unref(); } catch (_) {} }
   } catch (e) { console.error('Falha → não lida:', e.message); }
 }
 async function updateMsgStatus(wamid, upd) {
@@ -8856,6 +8881,8 @@ async function _recordBotFail(phone, shown, errText, accountId, owner, type) {
         'botfail:' + (accountId || 'sem'), { tipo: 'erro', alvo: 'bots' });
     } catch (_) {}
     await supabase.from('contacts').update({ last_message_at: ts, last_message_preview: prev, last_message_direction: 'outbound', last_message_status: null }).eq('phone', phone).eq('owner', owner || ' ');
+    // ⚠️ (v485) conversa de verdade (lead falou nas últimas 24 h, ou bot disparado à mão): fica NÃO LIDA
+    try { if (owner) await _falhaViraNaoLida({ id: null, phone, owner, timestamp: ts, wamid: null, _semSegunda: true }); } catch (_) {}
     _vigiaFalha(owner, accountId, errText).catch(() => {}); // 🚨 muitas falhas no mesmo número → aviso + pausa
   } catch(e) { console.error('recordBotFail:', e.message); }
 }
@@ -10627,6 +10654,7 @@ async function _startBotInterno(botId, phone, accountId, owner, seedAccount, emS
   if (!supabase) return null;
   let ownerEmail = owner;
   if (!ownerEmail) { const { data:b } = await supabase.from('bots').select('owner').eq('id',botId).maybeSingle(); ownerEmail = b?.owner || null; }
+  if (seedAccount) _botManualMarca(ownerEmail, phone); // (v485) disparado à mão, de dentro da conversa
   // 🔒 DOIS TOQUES = UM DISPARO. Se este mesmo bot acabou de ser disparado para
   // este mesmo lead (últimos 10 segundos) e ainda está rodando, devolve aquele
   // disparo em vez de criar outro. Sem isto, um toque duplo no botão punha duas
@@ -13871,6 +13899,7 @@ app.post('/bot-runs/:id/retomar', async (req, res) => {
     if (!a || String(a.run.id) !== String(req.params.id))
       return res.status(409).json({ error: 'Não dá mais para retomar este bot: ele já foi retomado, foi desligado ou alterado, ou já há outro bot em andamento para este lead.' });
     const { run, node } = a;
+    _botManualMarca(req.owner, reg.phone); // (v485) retomado à mão
     const agora = new Date().toISOString();
     let novo = { status: 'running', pause_until: null, updated_at: agora }, segue = run.current_node_id, esperando = false;
     if (node.type === 'pause') {
