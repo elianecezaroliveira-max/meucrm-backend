@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 487;
+const SERVER_VER = 488;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -10454,6 +10454,76 @@ async function _elaRespondeuDepois(phone, owner, desde) {
     return !!(data && data.length);
   } catch (_) { return false; }
 }
+// 🩹 (v488) EXECUÇÃO ENCALHADA NO MEIO DO ENVIO. Ela (09/12): "Porque o bot não seguiu?" — o modelo com botões saiu às
+// 12:14:10, o servidor foi trocado (deploy) nesse mesmo segundo e a execução NUNCA foi marcada "esperando resposta": ficou
+// "rodando" para sempre. O lead clicou em "Verificar simulação" às 12:31 e ninguém respondeu.
+// Agora, a cada minuto: execução "rodando" PARADA há mais de 90 s num passo que só ESPERA — modelo com botões que JÁ SAIU
+// (está gravado, sem falha) ou "Aguardar resposta" — passa a esperar a resposta. NADA é reenviado.
+// Se o lead já clicou/respondeu nesse meio-tempo (há menos de 6 h, e ninguém escreveu para ele depois), o bot segue por
+// essa resposta, UMA vez — pelo caminho de sempre (handleBotReply, com a trava atômica dele).
+// Qualquer outro passo encalhado fica como está: não dá para saber se a mensagem saiu, e nada sai "do nada".
+const _CURA_PARADO_MS = Number(process.env.BOT_CURA_PARADO_MS != null ? process.env.BOT_CURA_PARADO_MS : 90000);
+const _CURA_RESPOSTA_MS = 6 * 3600000;
+const _curaVista = new Map(); // execução|carimbo → já olhei e não era caso (não olha de novo a cada ciclo)
+async function _botCuraEncalhadas() {
+  if (!supabase) return 0;
+  let curadas = 0;
+  try {
+    const lim = new Date(Date.now() - _CURA_PARADO_MS).toISOString(), piso = new Date(Date.now() - 48 * 3600000).toISOString();
+    const { data: runs } = await supabase.from('bot_runs').select('id, bot_id, owner, contact_phone, current_node_id, status, updated_at')
+      .eq('status', 'running').lt('updated_at', lim).gte('updated_at', piso).order('updated_at', { ascending: false }).limit(40);
+    for (const run of runs || []) {
+      const chave = run.id + '|' + run.updated_at;
+      if (_curaVista.has(chave)) continue;
+      _curaVista.set(chave, Date.now());
+      try { if (await _botCuraUma(run, lim)) curadas++; } catch (e) { console.error('execução encalhada:', e.message); }
+    }
+    if (_curaVista.size > 2000) { const corte = Date.now() - 49 * 3600000; for (const [k, v] of _curaVista) if (v < corte) _curaVista.delete(k); }
+  } catch (e) { console.error('execuções encalhadas:', e.message); }
+  return curadas;
+}
+async function _botCuraUma(run, lim) {
+  const node = await _nodeById(run.current_node_id);
+  if (!node || !(await _botAtivo(run.bot_id))) return false;
+  let cfg = node.config || {};
+  try { if (typeof cfg === 'string') cfg = JSON.parse(cfg); } catch (_) { cfg = {}; }
+  const OW = run.owner || null, phone = run.contact_phone;
+  let desde = null; // quando o passo começou a esperar
+  if (node.type === 'message') {
+    if (!(cfg.mode === 'template' && Array.isArray(cfg.buttons) && cfg.buttons.length > 0)) return false;
+    const edges = await _edgesFrom(node.id);
+    if (!edges || !edges.length) return false;
+    // o modelo deste passo SAIU mesmo? (gravado DEPOIS de a execução chegar aqui, e sem falha)
+    const ini = new Date(Date.parse(run.updated_at) - 1000).toISOString();
+    const { data: saiu } = await supabase.from('messages').select('timestamp, status, type')
+      .in('phone', phoneVariants(phone)).eq('owner', OW || ' ').eq('direction', 'outbound').gte('timestamp', ini).order('timestamp', { ascending: true }).limit(5);
+    const m = (saiu || []).find(x => x.type === 'template');
+    if (!m || m.status === 'failed') return false;
+    desde = m.timestamp;
+  } else if (node.type === 'wait_reply') {
+    desde = run.updated_at;
+  } else return false;
+  const _hrs = (cfg.timeout_hours && cfg.timeout_hours > 0) ? cfg.timeout_hours : 48;
+  const pauseUntil = new Date(Date.parse(desde) + _hrs * 3600000).toISOString();
+  // só quem "pegar" a execução ainda parada no mesmo passo (dois servidores no ar, ou ela andou neste instante)
+  const { data: pego } = await supabase.from('bot_runs').update({ status: 'waiting_reply', pause_until: pauseUntil, updated_at: new Date().toISOString() })
+    .eq('id', run.id).eq('status', 'running').eq('current_node_id', run.current_node_id).lt('updated_at', lim).select('id');
+  if (!pego || !pego.length) return false;
+  console.log('Bot: execução encalhada no meio do envio voltou a esperar a resposta (' + phone + ')');
+  // o lead JÁ respondeu/clicou depois que o passo saiu? o bot segue por essa resposta (a 1ª é a que vale)
+  try {
+    const { data: ins } = await supabase.from('messages').select('content, type, timestamp')
+      .in('phone', phoneVariants(phone)).eq('owner', OW || ' ').eq('direction', 'inbound').gt('timestamp', desde).order('timestamp', { ascending: true }).limit(1);
+    const r = ins && ins[0];
+    if (r && ['text', 'button', 'interactive'].includes(r.type) && r.content && Date.now() - Date.parse(r.timestamp) <= _CURA_RESPOSTA_MS
+        && !(await _elaRespondeuDepois(phone, OW, r.timestamp))) {
+      console.log('Bot: o lead já tinha respondido — segue pela resposta dele (' + phone + ')');
+      await handleBotReply(phone, String(r.content), OW);
+    }
+  } catch (e) { console.error('execução encalhada (resposta do lead):', e.message); }
+  return true;
+}
+setInterval(() => { _soMaestro(_botCuraEncalhadas)().catch(() => {}); }, Math.max(300, Number(process.env.BOT_CURA_CADA_MS != null ? process.env.BOT_CURA_CADA_MS : 60000)));
 async function handleBotReply(phone, text, owner) {
   if (!supabase) return false;
   await _paraBotSeLeadRespondeu(phone, owner);
