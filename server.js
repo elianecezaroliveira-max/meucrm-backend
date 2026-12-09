@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 485;
+const SERVER_VER = 487;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2938,6 +2938,93 @@ async function _pcLimpaReacoesFalsas(owner, fone) {
     await q;
   } catch (e) { console.error('limpar reações-balão do PC:', e.message); }
 }
+// 🙈 (v487) CONVERSA DO PC QUE ELA NÃO QUER NO FILAZ — ela (10/12, print de uma conversa pessoal vinda do WhatsApp do PC):
+// "Essa conversa, quando for no PC, eu não quero ver ela, ok? no FILAZ". O WhatsApp do PC é o dela: tem família e amigos
+// no meio dos clientes. Lista por dono (settings pc_fora::<dono>) de telefones e de nomes de conversa que o espelho e os
+// avisos IGNORAM. Ao pôr uma conversa na lista, o que o PC já tinha trazido dela sai do FILAZ (lixeira de mensagens, 30
+// dias). Se a conversa era só do PC (número interno, ou lead sem etapa/etiqueta/anotação e sem outras mensagens), o
+// contato vai para a lixeira de leads; se o lead tem conversa pelos números da API, essa parte fica como está.
+// No WhatsApp do PC nada muda. Dá para voltar atrás (fora:false): a conversa volta quando for aberta lá de novo.
+const _pcForaK = (owner) => 'pc_fora::' + owner;
+const _pcForaMem = {};
+async function _pcForaDe(owner) {
+  if (_pcForaMem[owner]) return _pcForaMem[owner];
+  let v = null;
+  try { const { data } = await supabase.from('settings').select('value').eq('key', _pcForaK(owner)).maybeSingle(); v = (data && data.value) ? JSON.parse(data.value) : null; } catch (_) {}
+  if (!v || typeof v !== 'object') v = {};
+  v.fones = (v.fones && typeof v.fones === 'object') ? v.fones : {};
+  v.nomes = (v.nomes && typeof v.nomes === 'object') ? v.nomes : {};
+  return (_pcForaMem[owner] = v);
+}
+async function _pcForaGrava(owner, v) {
+  _pcForaMem[owner] = v;
+  try { await supabase.from('settings').upsert({ key: _pcForaK(owner), value: JSON.stringify(v), updated_at: new Date().toISOString() }, { onConflict: 'key' }); } catch (e) { console.error('pc_fora:', e.message); }
+}
+function _pcForaTem(v, phone, nome) {
+  if (!v) return false;
+  if (phone && v.fones[String(phone)]) return true;
+  const k = _pcNorma(nome);
+  return !!(k && v.nomes[k]);
+}
+app.get('/pc/fora', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.json({ conversas: [] });
+  try { const v = await _pcForaDe(req.owner); res.json({ conversas: Object.keys(v.fones).map(f => ({ phone: f, nome: v.fones[f].nome || '', em: v.fones[f].em || null })).sort((a, b) => String(b.em || '').localeCompare(String(a.em || ''))) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/pc/fora', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase) return res.status(500).json({ error: 'sem banco' });
+  try {
+    const owner = req.owner; const b = req.body || {};
+    const phone = String(b.phone || '').replace(/\D/g, '');
+    if (!phone) return res.status(400).json({ error: 'Qual conversa?' });
+    const v = await _pcForaDe(owner);
+    const nomes = await _pcNomesDe(owner);
+    const nomePC = String(nomes[phone] || '').trim();
+    if (b.fora === false) { // voltar a trazer
+      const reg = v.fones[phone]; delete v.fones[phone];
+      [nomePC, reg && reg.nomePC].forEach(n => { const k = _pcNorma(n); if (k && v.nomes[k]) delete v.nomes[k]; });
+      await _pcForaGrava(owner, v);
+      try { delete _pcAvisos[owner]; } catch (_) {} // os avisos desta conversa voltam na próxima leitura da lista
+      return res.json({ ok: true, fora: false });
+    }
+    const { data: ct } = await supabase.from('contacts').select('*').eq('phone', phone).eq('owner', owner).maybeSingle();
+    const rotulo = String((ct && ct.name) || nomePC || phone).slice(0, 80);
+    v.fones[phone] = { nome: rotulo, nomePC, em: new Date().toISOString() };
+    const k = _pcNorma(nomePC); if (k) v.nomes[k] = phone;
+    await _pcForaGrava(owner, v);
+    // nada mais sai por esta conversa
+    try { const l = _pcFila.get(owner) || []; for (let i = l.length - 1; i >= 0; i--) if (l[i].phone === phone) l.splice(i, 1); } catch (_) {}
+    // o que o PC já trouxe sai do FILAZ (as mensagens do PC têm a marca pc: / pcav: / pcenv:)
+    let tiradas = 0, contatoSaiu = false;
+    try {
+      const { data: linhas } = await supabase.from('messages').select('*').eq('owner', owner).eq('phone', phone).like('wamid', 'pc%').limit(3000);
+      if (linhas && linhas.length) {
+        try { await _msgLixGuarda(owner, phone, rotulo, linhas, 'conversa do WhatsApp do PC (' + linhas.length + ' mensagens)'); } catch (e) { console.error('lixeira (pc fora):', e.message); }
+        await supabase.from('messages').delete().eq('owner', owner).eq('phone', phone).like('wamid', 'pc%');
+        tiradas = linhas.length;
+      }
+    } catch (e) { console.error('pc fora (mensagens):', e.message); }
+    if (ct) {
+      const { data: resto } = await supabase.from('messages').select('content, direction, timestamp, status, account_id').eq('owner', owner).eq('phone', phone).order('timestamp', { ascending: false }).limit(1);
+      const ult = resto && resto[0];
+      const contaPC = await _pcConta(owner, false);
+      const semDados = !ct.stage_id && !((ct.tags || []).length) && !String(ct.notes || '').trim();
+      if (!ult && (_ehFonePcInterno(phone) || semDados)) {
+        const { error } = await supabase.from('contacts').delete().eq('phone', phone).eq('owner', owner);
+        if (!error) { contatoSaiu = true; try { const lixo = await _leadTrash(owner); lixo.unshift({ contact: ct, deleted_at: new Date().toISOString() }); await _leadTrashSalva(owner, lixo); } catch (e) { console.error('lixeira (pc fora):', e.message); } }
+      } else {
+        const campos = { unread_count: 0, first_unread_at: null };
+        if (ult) Object.assign(campos, { last_message_at: ult.timestamp, last_message_preview: String(ult.content || '').slice(0, 80), last_message_direction: ult.direction, last_message_status: ult.direction === 'outbound' ? (ult.status || null) : null });
+        else Object.assign(campos, { last_message_preview: null, last_message_status: null });
+        if (contaPC && String(ct.account_id || '') === String(contaPC)) campos.account_id = (ult && ult.account_id) || null;
+        await supabase.from('contacts').update(campos).eq('phone', phone).eq('owner', owner);
+      }
+    }
+    res.json({ ok: true, fora: true, tiradas, contatoSaiu, nome: rotulo });
+  } catch (e) { console.error('pc fora:', e.message); res.status(500).json({ error: 'Não consegui tirar esta conversa: ' + e.message }); }
+});
 // POST /pc/espelho { nome, fone?, grupo?, mensagens:[{ k, quem:'eu'|'lead', texto, ts, st? }] } — só o que o assistente leu na tela
 app.post('/pc/espelho', async (req, res) => {
   if (!_exigeLogin(req, res)) return;
@@ -2951,12 +3038,18 @@ app.post('/pc/espelho', async (req, res) => {
       const tirados = await _pcTiraGrupo(owner, nome, false); // (só a conversa com este nome exato, "o grupo X" — nunca a de uma pessoa chamada "X")
       return res.json({ ok: true, grupo: true, novas: 0, tirados });
     }
+    const _fora = await _pcForaDe(owner); // 🙈 (v487)
+    if (_pcForaTem(_fora, null, nome)) return res.json({ ok: true, fora: true, novos: 0 });
     const dig = String(b.fone || '').replace(/\D/g, '');
     // (v469) conversa SEM número na tela: se ela já foi JUNTADA a um lead (ou o espelho já ligou esse nome a um
     // telefone), vai para a conversa do lead; senão, o número interno de sempre. A chave de cada mensagem continua
     // sendo calculada pelo número interno — assim o que já tinha entrado não entra de novo depois de juntar.
     let phone = dig.length >= 10 ? await resolveExistingPhone(dig, owner) : await _pcFoneDoNome(owner, nome);
     const baseK = dig.length >= 10 ? phone : _pcFoneInterno(owner, nome);
+    if (_pcForaTem(_fora, phone, nome)) { // 🙈 (v487) a conversa está na lista (o título mudou no WhatsApp? guarda o nome novo também)
+      const kN = _pcNorma(nome); if (kN && !_fora.nomes[kN]) { _fora.nomes[kN] = phone; await _pcForaGrava(owner, _fora); }
+      return res.json({ ok: true, fora: true, novos: 0 });
+    }
     const conta = await _pcConta(owner, true);
     const sha = (t) => require('crypto').createHash('sha1').update(t).digest('hex').slice(0, 28);
     const msgs = [].concat(b.mensagens || []).slice(-80).map(m => {
@@ -3320,10 +3413,13 @@ app.post('/pc/avisos', async (req, res) => {
     }
     const antes = _pcAvisos[owner] || {}; const agora = {}; let novos = 0, lidas = 0;
     const conta = lista.length ? await _pcConta(owner, true) : null;
+    const _foraAv = await _pcForaDe(owner); // 🙈 (v487)
     for (const c of lista) {
       const chave = c.n + '|' + c.previa; agora[c.nome] = chave;
       if (antes[c.nome] === chave) continue; // nada mudou nesta conversa
+      if (_pcForaTem(_foraAv, null, c.nome)) continue; // 🙈 (v487) conversa que ela não quer no FILAZ
       const phone = await _pcFoneDoNome(owner, c.nome);
+      if (_pcForaTem(_foraAv, phone, c.nome)) continue;
       await _pcNomeGuarda(owner, phone, c.nome);
       // ❤️ (v481) reação: vai para a mensagem que recebeu, a lista mostra "Reagiu com…" e fica não lida — sem balão
       const _rea = _pcReacaoDaPrevia(c.previa);
@@ -3987,6 +4083,14 @@ app.post("/send-media", async (req, res) => {
       accountType = account.type || 'cloudapi'; evolutionInstance = account.evolution_instance || null;
     }
   }
+
+  // 💻 (v486) ARQUIVO numa conversa do WhatsApp do PC. Ela (10/12, print): "Erro ao enviar arquivo: WhatsApp QR
+  // desconectado — gere o QR novamente em Contas" … "Porque não está deixando enviar?". A conta "PC" é guardada como
+  // QR (sem aparelho pareado): o arquivo caía no envio por QR e a resposta mandava gerar um QR que não existe. Pelo
+  // WhatsApp do PC o FILAZ só envia TEXTO (o assistente cola e confere o texto na conversa); foto, PDF, áudio e vídeo
+  // ainda não. A resposta agora diz isso — e nada é gravado nem enviado.
+  if (_ehInstPC(evolutionInstance))
+    return res.status(400).json({ error: 'Esta conversa é do WhatsApp do PC: por aqui o FILAZ só envia texto. Envie este arquivo pelo próprio WhatsApp do PC — ele aparece nesta conversa em seguida.', pc: true });
 
   // ── Conta QR (motor embutido): envia a mídia direto pelo WhatsApp pareado ──
   if (accountType === 'evolution' && evolutionInstance && WA_EMBEDDED) {
