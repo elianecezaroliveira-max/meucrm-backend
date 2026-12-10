@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 488;
+const SERVER_VER = 489;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -2019,7 +2019,10 @@ async function addNotice(owner, text, dedupeKey, opts) {
       id: 'av' + now.toString(36) + Math.random().toString(36).slice(2, 7),
       text, ts: now, k: dedupeKey || null, read: false,
       tipo: (opts && opts.tipo) || 'info',   // erro | ok | info
-      alvo: (opts && opts.alvo) || null      // contas | modelos | automacao | bots
+      alvo: (opts && opts.alvo) || null,     // contas | modelos | automacao | bots
+      // 💬 (v489) o LEAD do aviso (só os dígitos) — ela (10/12, print do aviso de falha do bot): "Deveria aparecer a opção
+      // de ir para o chat que deu erro". A tela mostra "Abrir conversa ›" quando o aviso traz o lead.
+      ...((opts && opts.fone && String(opts.fone).replace(/\D/g, '')) ? { fone: String(opts.fone).replace(/\D/g, '') } : {})
     });
     list = list.slice(0, 80);
     await supabase.from('settings').upsert({ key: K, value: JSON.stringify(list), updated_at: new Date().toISOString() });
@@ -8982,7 +8985,7 @@ async function _recordBotFail(phone, shown, errText, accountId, owner, type) {
     // Avisa que um bot não está conseguindo enviar (1 aviso por hora, por número)
     try {
       addNotice(owner, 'Um bot não conseguiu enviar uma mensagem' + (acctAviso ? ' pelo número ' + acctAviso : '') + ': ' + (errText || 'falha no envio'),
-        'botfail:' + (accountId || 'sem'), { tipo: 'erro', alvo: 'bots' });
+        'botfail:' + (accountId || 'sem'), { tipo: 'erro', alvo: 'bots', fone: phone });
     } catch (_) {}
     await supabase.from('contacts').update({ last_message_at: ts, last_message_preview: prev, last_message_direction: 'outbound', last_message_status: null }).eq('phone', phone).eq('owner', owner || ' ');
     // ⚠️ (v485) conversa de verdade (lead falou nas últimas 24 h, ou bot disparado à mão): fica NÃO LIDA
@@ -9105,7 +9108,7 @@ async function _botJaMandou(phone, owner, desde, conteudos) {
 }
 async function _antiRepeteBarra(phone, owner, accountId, oque) {
   console.error('🛡️ ANTI-REENVIO: bot ia mandar DE NOVO para ' + phone + ' (' + oque + ') — barrado');
-  try { await addNotice(owner, 'O FILAZ barrou um reenvio: o bot ia mandar de novo "' + String(oque).slice(0, 60) + '" para ' + phone + '. Nada foi enviado. Se isso se repetir, me avise.', 'antirepete:' + phone, { tipo: 'erro', alvo: 'bots' }); } catch (_) {}
+  try { await addNotice(owner, 'O FILAZ barrou um reenvio: o bot ia mandar de novo "' + String(oque).slice(0, 60) + '" para ' + phone + '. Nada foi enviado. Se isso se repetir, me avise.', 'antirepete:' + phone, { tipo: 'erro', alvo: 'bots', fone: phone }); } catch (_) {}
   return 'repetido';
 }
 async function sendBotMsg(phone, accountId, text, owner, nodeAccountId, imgUrl, midiaPath, guarda) {
@@ -9851,7 +9854,7 @@ async function _criaTarefaDoBot(cfg, run) {
     await new Promise(r => setTimeout(r, 800 * tent));
   }
   // 3 tentativas e nada: ela PRECISA saber (senão a tarefa some em silêncio)
-  try { await addNotice(run.owner, 'A tarefa "' + title + '" do bot não foi criada para ' + nome + ' (' + phone + '). Crie na mão e me avise.', 'tarefa-bot:' + phone + ':' + title, { tipo: 'erro' }); } catch (_) {}
+  try { await addNotice(run.owner, 'A tarefa "' + title + '" do bot não foi criada para ' + nome + ' (' + phone + '). Crie na mão e me avise.', 'tarefa-bot:' + phone + ':' + title, { tipo: 'erro', fone: phone }); } catch (_) {}
   return false;
 }
 // ⛔ PARADA GERAL (v408) — o botão "PARAR TUDO" dela: enquanto ligada, o gotejamento não move ninguém e
