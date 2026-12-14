@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 494;
+const SERVER_VER = 495;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -7980,7 +7980,7 @@ async function _vendasCobrarVarios(owner, cs, v, idDocumentos) {
   cand.forEach(c => { if (!respondeu.has(c.phone)) sai.add(c.phone); });
   return sai;
 }
-// 🛡️ (v494) Ela (15/12): "na importação da planilha, nunca mover de volta para o disparo um lead que já está em Vendas
+// 🛡️ (v494) Ela (14/12): "na importação da planilha, nunca mover de volta para o disparo um lead que já está em Vendas
 // Portabilidade". Devolve os telefones (com e sem o 9) e a etapa de quem está em QUALQUER etapa de Vendas; a importação
 // (planilha do Google, arquivo e n8n) não toca nesses leads — nem etapa, nem nome. Não conseguiu ler → erro (a importação
 // para em vez de arriscar tirar alguém de Vendas).
@@ -8020,7 +8020,13 @@ async function _vendasBotIniciou(owner, botId, phone) {
 async function _vendasIaTxt(owner, phone, lead, atalhos, bots, msgs) {
   if (!_vendasDona(owner) || !lead || !lead.stage_id) return '';
   const m = await _vendasMapa(owner);
-  if (m.porId[lead.stage_id] !== 'documentos') return '';
+  const _ch = m.porId[lead.stage_id];
+  if (!_ch) return '';
+  if (_ch !== 'documentos') { // 📘 (v495) as outras etapas: a IA segue a parte do guia que trata dela
+    const e = VENDAS_ETAPAS.find(x => x.chave === _ch);
+    return '\n\n### ETAPA DE VENDAS DESTE LEAD: ' + String((e && e.nome) || _ch).toUpperCase() + ' (pipeline "' + VENDAS_NOME + '")\n'
+      + 'Sugira SÓ o próximo passo desta etapa, pela parte do guia de respostas que trata dela. Se a conversa mostrar que ele já passou desta etapa, vale a conversa.';
+  }
   const v = await _vendasLe(owner);
   const f = phoneVariants(phone).find(x => v.leads[x]);
   const a = (f && v.leads[f]) || {};
@@ -11702,6 +11708,10 @@ const _iaSugCache = {};   // dona|fone|últimaMsgDoLead → { t, mensagens }
 const IA_PRE_ESPERA_MS = Math.max(0, parseInt(process.env.IA_PRE_ESPERA_MS || '8000', 10) || 0);
 const IA_PRE_TETO_DIA = Math.max(0, parseInt(process.env.IA_PRE_TETO_DIA || '400', 10) || 0);
 const IA_SUG_GUARDA_MS = 3 * 3600000;
+// 💰 (v495) TETO DO DIA. Ela (14/12): "Coloque o teto de 90 por dia" — o custo da IA tem de caber em R$ 50/mês. Conta
+// cada sugestão que a IA PENSOU de fato (a guardada, a regra ensinada e o cumprimento montado na tela não contam); no
+// dia em que chega a 90, a sugestão para até a virada do dia (Brasília) com o motivo na tela. IA_TETO_DIA=0: sem teto.
+const IA_TETO_DIA = Math.max(0, parseInt(process.env.IA_TETO_DIA || '90', 10) || 0);
 const _iaPreT = new Map(), _iaPreFila = [];
 const _iaPre = { rodando: false, dia: '', n: 0, pausaAte: 0, feitas: 0, puladas: 0 };
 // ═════════ 📈 (v478) MAIS SUGESTÕES APROVEITADAS — o que as recusadas dela mostraram (03/12) ═════════
@@ -11767,11 +11777,14 @@ function _iaTamanhoTxt(exemplos) {
 }
 // 👋 RETOMADA: a última mensagem da conversa é de OUTRO dia → ela retoma com a rápida de saudação (/dia, /tarde,
 // /noite pela hora de Brasília). Entra como primeira opção, na hora de entregar (a sugestão guardada não muda).
-function _iaComSaudacao(r, ultTs, rapidas, agoraMs) {
+function _iaComSaudacao(r, ultTs, rapidas, agoraMs, info) {
   try {
     if (!r || !Array.isArray(r.itens) || !r.itens.length || (r.explicacao && r.explicacao.despedida)) return r;
     const agora = agoraMs || Date.now();
-    if (!ultTs || !_iaDiaBRT(ultTs) || _iaDiaBRT(ultTs) >= _iaDiaBRT(new Date(agora).toISOString())) return r; // a última mensagem é de hoje
+    const _outroDia = !!ultTs && !!_iaDiaBRT(ultTs) && _iaDiaBRT(ultTs) < _iaDiaBRT(new Date(agora).toISOString());
+    // 📘 (v495) guia: "Primeira mensagem do dia na conversa: cumprimento separado e, na mensagem seguinte, a informação"
+    const _primeiraDoDia = !!(info && info.semFalaHoje && !info.primeiroContato);
+    if (!_outroDia && !_primeiraDoDia) return r; // ela já falou hoje (ou é o primeiro contato)
     const h = new Date(agora - _BRT_MS).getUTCHours();
     const at = h < 12 ? 'dia' : h < 18 ? 'tarde' : 'noite';
     const rp = (rapidas || []).find(x => x.atalho === at);
@@ -11841,6 +11854,9 @@ async function _iaPontoUsou(owner, phone, aceita) {
     await _iaPlacarSoma(owner, aceita ? ['u', 'a'] : ['u']);
   } catch (e) { console.error('IA placar (uso):', e.message); }
 }
+async function _iaTetoUsadas(owner) {
+  try { const o = await _iaPlacarLe(owner); return Number((o[_iaDiaBRT(new Date().toISOString())] || {}).ia) || 0; } catch (_) { return 0; }
+}
 async function _iaPlacarResumo(owner) {
   try {
     const o = await _iaPlacarLe(owner);
@@ -11884,6 +11900,231 @@ async function _iaPreAnda() {
   } finally { _iaPre.rodando = false; }
 }
 const _iaMemK = (owner, parte) => 'ia_mem::' + (owner || ' ') + '::' + parte;
+// ── 📘 (v495) GUIA DE RESPOSTAS DA IA ─────────────────────────────────────────────────────────────────────────
+// Ela (14/12): "Montei com a Claude o 'Guia de respostas da IA do FILAZ', feito das minhas 2.653 respostas reais…
+// Quero que a sugestão da IA passe a usar esse guia: 1. junte o guia ao manual (estilo e fluxo); quando o guia e um
+// exemplo antigo divergirem, vale o guia. 2. antes de sugerir, veja a etapa do lead no pipeline Vendas Portabilidade
+// e o convênio pela etiqueta. 3. quando o guia mostra que eu costumo mandar um bot ou uma resposta rápida naquela
+// situação, sugira o próprio bot ou a resposta rápida, e não um texto parecido. 4. sugira também em conversa nova e
+// no cumprimento do dia. 5. respeite a lista 'Nunca sugerir'. 6. continua só sugestão: nada é enviado sem o meu clique."
+// O guia é a 4ª parte da memória (ia_mem::dona::guia). Sem nada gravado, vale este texto (o guia que ela mandou, sem
+// a parte de estatística). Para o pedido não crescer à toa (o custo tem de caber em R$ 50/mês), cada pedido leva só:
+// "Como usar" + a(s) seção(ões) da etapa do lead + "Nunca sugerir". A tabela "quando usar" não vai como texto: vira o
+// MOMENTO de cada bot/rápida (o que deixa a IA devolver o item em vez de escrever um texto parecido).
+const IA_GUIA_PADRAO = `## Como a IA deve usar este guia
+- A IA só sugere. Nada sai sem o clique dela.
+- Antes de sugerir, ver em qual etapa do pipeline Vendas Portabilidade o lead está e qual é o convênio pela etiqueta (SIAPE ou INSS).
+- Quando ela costuma mandar um bot ou uma resposta rápida naquela situação, sugerir o próprio bot ou a resposta rápida, no formato [bot: NOME] ou [rapida: /x]. Não reescrever o conteúdo do bot como texto.
+- Primeira mensagem do dia na conversa: cumprimento separado ([rapida: /dia] ou [rapida: /tarde], ou "Bom dia, {nome}! Tudo bem?") e, na mensagem seguinte, a informação. Ela fez isso mais de 330 vezes.
+- Confirmação é curta: "Está bem", "Isso mesmo", "Perfeito!", "Ah sim". Uma ideia por mensagem.
+- Quando a resposta depende do sistema do banco, sugerir "Um instante" (ela usou 45 vezes) ou "Vou verificar e já retorno aqui 🙏🏼".
+- Quando este guia e um exemplo antigo divergirem, vale este guia. As regras do manual de estilo e do fluxo que o FILAZ já tem continuam valendo.
+
+## 1. Primeiro contato (antes da simulação)
+- Cliente clica em "Verificar simulação" ou diz "Oi", "Como?", "Quero": [bot: SIMULAÇÃO] (45 vezes).
+- Ela já disse que vai simular e o cliente responde "Tá", "Ok", "Quem é?", ou manda o extrato: [bot: SEGUE SIMULAÇÃO] (26). No meio das duas frases desse bot ela envia a simulação.
+- "Não entendi", "Eu não confirmei nada": [rapida: /deseja] (10).
+- Número errado, "não sou fulano", "pela LGPD não me mande mais", "Não" para "também trabalha no SIAPE?": [bot: INCOMÔDO] (47). Não insistir nem oferecer de novo.
+- "Não tenho interesse, obrigada", "Vou querer não": [rapida: /disposição] (49).
+- "Onde fica o escritório?": [rapida: /escritorio].
+
+## 2. Simulação enviada (dúvidas)
+SIAPE
+- "Qual o prazo?", "Como seria?", "Achei interessante", "Assim já dá para fazer", "Só essas dá para portar?": [bot: PRAZO SIAPE SEGUIR] (31). O bot já responde o prazo e pergunta se quer seguir.
+- "O que precisa para fazer?": [bot: PRAZO SIAPE] e [bot: LISTA SIAPE]. A lista vai pelo bot porque ele coloca a etiqueta.
+- "Vai liberar em qual conta?": "Será creditado na conta do contracheque, a mesma que recebe os proventos 🙏🏼". Se o bot de prazo já falou da conta, dizer de outro jeito.
+- "Não dá para liberar em outra conta?": "Conseguimos alterar sim, como a conta não está no contracheque o banco irá solicitar o extrato bancário ou uma foto da carta escrita a punho confirmando a conta 🙏🏼". Só conta no CPF do cliente.
+INSS
+- "Que banco é?", "Quantas parcelas e o valor delas?", "Quais as condições de pagamento?", "Dá para liberar um valor melhor?": [bot: PRAZO INSS SEGUIR] (33). Se perguntou o banco, antes dizer o banco que está escrito nesta conversa.
+- "Já não tiro meu salário todo, vou tirar menos?": "Não será descontado nem um outro valor do seu benefício, pois essa parcela já é descontada todos os meses".
+- Conta: o valor cai sempre na conta onde recebe o benefício e não dá para alterar.
+Os dois convênios
+- "Por esse valor não compensa", "Esse valor é exato?", "Preciso de 5 mil": [rapida: /proximo] (24). Se pediu um valor que não chega: "Entendo, {nome}!" antes.
+- "Vou pensar", "Vou analisar", "Vejo com calma": [rapida: /aguardo] (21). Ela aceitou essa sugestão da IA.
+- "Essa proposta ainda é válida?", "👍" depois da proposta: [rapida: /seguir] (17).
+- "A parcela vai ser o mesmo valor?": "Sim, o valor de parcela permanece o mesmo, apenas o prazo será alterado".
+- "Fiz as contas e vou pagar muito mais": "Como não é um contrato novo, já existe o saldo devedor dessa parcela" / "O saldo devedor aumenta apenas o valor que irá receber".
+- "Esse valor é a minha dívida?": "[VALOR] é o valor que será liberado na sua conta" / "O saldo devedor é de [VALOR]".
+- "Minha margem está negativa": "Sabe qual é o valor da margem negativa?" (8). Margem zerada: "Pode sim, pois o valor de parcela permanece o mesmo". "Ainda tenho margem": "Não é necessário margem livre para realizar o refinanciamento".
+- "Já fiz essa portabilidade": "Teremos que aguardar mais alguns meses para uma nova liberação 🙏🏼" ou [rapida: /teremos] (23 no total). Nunca ORIENTAÇÕES.
+- "Tem carência?": "Não é incluído carência pois ela reduz o valor liberado".
+- "Qual a taxa?": dizer a taxa do banco deste cliente, só se o banco estiver na conversa. A IA sugeriu /proposta nesse caso e ela não usou.
+- "Vai mexer no meu seguro?": "O seguro está incluso nessa parcela?".
+- Pergunta sobre contrato que não entrou: dizer o motivo em uma frase (por exemplo, saldo devedor abaixo do mínimo para portabilidade).
+
+## 3. Documentos
+- "Sim", "Pode fazer", "Vamos seguir" depois de "Deseja seguir com a proposta?": "Está bem" + [bot: LISTA SIAPE] (13) ou [bot: LISTA INSS]. Quando a IA sugeriu /lista, ela trocou pelo bot.
+- "Mais tarde envio", "Só quando chegar em casa": "Está bem" ou "Está bem 🙏🏼". Só confirmar.
+- Mandou parte dos dados: "Falta apenas o endereço 🙏🏼" (7), "Falta apenas o contracheque 🙏🏼", "Falta apenas a foto do RG 🙏🏼".
+- "Só tenho o endereço de cabeça": "Pode enviar digitado mesmo, usaremos apenas para cadastro".
+- Mandou tudo (documentos, extrato, e-mail e telefone): [bot: DIGITAR] (55). Se for a primeira mensagem do dia, cumprimento antes.
+- Erro ao autorizar no SouGov: "Volta uma tela e clica em "Cancelar autorização"" e depois "Cancela toda autorização que estiver como "PORTABILIDADE"".
+- Mandou print ou texto da autorização feita: "Perfeito! Já envio aqui o aceite 🙏🏼".
+
+## 4. Aceite enviado
+- "Ok" depois de "Vou digitar a proposta e já te envio aqui o aceite": no máximo [rapida: /aceite] ("{nome}, segue aceite:"). O link e o nome do cliente ela cola.
+- Aceite demorando para liberar: "{nome}, está com instabilidade para liberar a proposta" / "Assim que liberar o aceite envio aqui🙏🏼".
+- "O que eu tenho que fazer?": "Precisa clicar no link e realizar a biometria facial 🙏🏼".
+- "Não tem link": "Vou enviar novamente" (ela cola o aceite).
+- "Fiz", "Pronto, assinado", "Ok" logo após o aceite: "Perfeito!" + [bot: ORIENTAÇÕES] (30).
+- Diz que fez, mas não constou: "Ainda não constou em sistema o aceite, conseguiu acessar o link e realizar a selfie?".
+INSS: desbloqueio e anuência
+- Benefício bloqueado: [rapida: /desblo 1], [rapida: /desblo 2], o vídeo [rapida: /desbloqueio_video] e [rapida: /ajuda].
+- "Já tenho empréstimo consignado": "Precisa acessar o aplicativo MEU INSS e solicitar o desbloqueio" / "Consegue solicitar o desbloqueio?".
+- Erro no aplicativo: "Consegue enviar print da tela?".
+- Vai fazer a anuência: "Perfeito, me avisa aqui assim que realizar a anuência" / "Se tiver dúvidas em alguma parte pode me enviar aqui também".
+- No INSS são dois desbloqueios e duas anuências: depois que a portabilidade averba, o benefício bloqueia de novo, o cliente desbloqueia e faz a anuência do refinanciamento.
+
+## 5. Aguardando saldo (5 dias úteis)
+- "Alguma novidade?", "Como está a proposta?": cumprimento + "O saldo segue em andamento e está previsto para chegar na [dia]-feira 🙌🏼". O dia é 5 dias úteis depois do aceite.
+- Na véspera, "Já recebeu o saldo?": "Vamos receber o saldo amanhã" / "Logo pela manhã retorno aqui 🙌🏼".
+- "O banco me ligou", "Chegou mensagem do banco": pode desconsiderar (é o que o bot ORIENTAÇÕES já avisou).
+- Banco cancelou: [rapida: /retenção_do_cliente] quando o motivo for retenção, e "Podemos incluir a proposta na segunda-feira novamente?" (5).
+
+## 6. Saldo chegou
+- Só ela vê se o saldo enquadrou. A IA entrega o esqueleto: "Recebemos o saldo da parcela de [VALOR] 🙌🏼", "A parcela libera o valor de [VALOR]" (21), [rapida: /maior] se ela disse que veio maior, e "Podemos seguir com a portabilidade da parcela?" (18, ou [rapida: /podemos]).
+- Cliente aceita ("Pode", "Sim"): Paraná Banco: "Está bem, segue aceite para portabilidade:" (8). Logo depois do pagamento do saldo, "Conseguiu realizar a autorização do refinanciamento?". Safra e Facta: aceite já foi unificado na digitação, então "Perfeito, vou liberar em sistema 🙌🏼" (5).
+- SMS do banco dizendo que finalizou a portabilidade: não é extrato. Próximo passo é a autorização do refinanciamento.
+
+## 7. Aguardando margem
+- "Alguma novidade?": "O banco credor ainda não liberou a margem" (6).
+- "Chegou mensagem que averbou": "Sim, as portabilidades foram realizadas" / "Agora vamos aguardar o banco credor liberar a margem".
+- "Quando cai?": até 2 dias úteis depois do dia do saldo. Só falar em 5 dias úteis quando já passaram 48 horas.
+
+## 8. Anuência e pagamento
+- Refinanciamento averbado: "Pode realizar a anuência no Sou Gov" (13).
+- "Fiz a anuência": "Perfeito! Assim que o valor for creditado retorno com a confirmação 🙏🏼" ou [rapida: /retorno].
+- Valor caiu: "{nome}, valor em conta ✅️" e "Pode confirmar?" (18).
+- Cliente comemora: "Maravilha, agradeço pela confiança e pela paciência🙌🏼".
+- Fechamento: "É possível que algum correspondente entre em contato ofertando a portabilidade dos contratos que portamos" (5) e "Surgindo uma nova possibilidade vantajosa retorno aqui também 🙏🏼" (7).
+
+## Sem resposta
+- No dia seguinte ao envio da lista sem retorno, ela cobra os dados para digitação.
+- Cliente que sumiu depois da proposta: "Analisou a proposta?".
+
+## Nunca sugerir
+- O aceite com link e nome do cliente. É personalizado e só ela envia.
+- A autorização do SouGov com banco e número de contrato. Muda por banco e por contrato.
+- O bot ORIENTAÇÕES quando o cliente diz que já fez essa portabilidade.
+- Que o saldo chegou, enquadrou, averbou ou que o valor caiu, sem ela ter escrito isso na conversa.
+- Valores, taxas, bancos, prazos ou datas que não estão na conversa.
+- "Agora vamos aguardar o saldo" antes de o cliente fazer o aceite.
+- Repetir com as mesmas palavras o que o bot acabou de dizer.
+- "Qualquer dúvida estou à disposição" no meio da operação.
+- Texto longo, "senhor" ou "senhora", ou mais de um emoji por mensagem.
+
+## Bots e respostas rápidas: quando usar
+- [bot: SIMULAÇÃO]: cliente pediu a simulação no primeiro contato.
+- [bot: SEGUE SIMULAÇÃO]: simulação pronta para enviar.
+- [bot: PRAZO SIAPE SEGUIR] / [bot: PRAZO INSS SEGUIR]: dúvidas depois da simulação.
+- [bot: LISTA SIAPE] / [bot: LISTA INSS]: cliente quer seguir (coloca a etiqueta digitar).
+- [bot: DIGITAR]: dados completos recebidos.
+- [bot: ORIENTAÇÕES]: cliente fez o aceite.
+- [bot: INCOMÔDO]: número errado ou pediu para sair da lista.
+- [bot: REFINANCIAMENTO]: refinanciamento de parcela que já está no banco de destino.
+- [rapida: /dia], [rapida: /tarde]: primeiro contato do dia.
+- [rapida: /disposição]: cliente não quer agora.
+- [rapida: /aguardo]: cliente vai pensar.
+- [rapida: /proximo]: dúvida se o valor é exato ou achou pouco.
+- [rapida: /seguir], [rapida: /deseja], [rapida: /proposta]: perguntar se quer seguir ou o que achou.
+- [rapida: /teremos]: já fez essa portabilidade ou não dá agora.
+- [rapida: /aceite]: cabeçalho do aceite (o link é ela quem cola).`;
+const _iaGuiaNorm = t => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const _IA_GUIA_CHAVES = [['geral', /como a ia deve usar/], ['quando', /bots e respostas rapidas/], ['nunca', /nunca sugerir/], ['sem_resposta', /sem resposta/], ['primeiro', /primeiro contato/],
+  ['simulacao', /simulacao enviada/], ['documentos', /documentos/], ['aguardando_saldo', /aguardando saldo/], ['saldo_chegou', /saldo chegou/], ['aguardando_margem', /aguardando margem/],
+  ['pagamento', /pagamento|anuencia/], ['aceite', /aceite/]];
+const _iaGuiaCache = { txt: null, secoes: null };
+function _iaGuiaSecoes(txt) {
+  const t = String(txt || '');
+  if (_iaGuiaCache.txt === t && _iaGuiaCache.secoes) return _iaGuiaCache.secoes;
+  const secoes = [];
+  for (const bloco of ('\n' + t).split(/\n##\s+/).slice(1)) {
+    const i = bloco.indexOf('\n'); const titulo = (i < 0 ? bloco : bloco.slice(0, i)).trim(); const corpo = (i < 0 ? '' : bloco.slice(i + 1)).trim();
+    const n = _iaGuiaNorm(titulo); const ch = (_IA_GUIA_CHAVES.find(x => x[1].test(n)) || [''])[0];
+    if (titulo && corpo) secoes.push({ titulo, chave: ch, corpo });
+  }
+  _iaGuiaCache.txt = t; _iaGuiaCache.secoes = secoes;
+  return secoes;
+}
+const _iaGuiaTexto = (mem, owner) => String((mem && mem.guia) || '').trim() || (_vendasDona(owner) ? IA_GUIA_PADRAO : '');
+// dentro de uma seção, os blocos "SIAPE" / "INSS…" (linha sem marcador) só entram para o convênio do lead
+function _iaGuiaDoConvenio(corpo, conv) {
+  if (conv !== 'SIAPE' && conv !== 'INSS') return corpo;
+  const out = []; let vale = true;
+  for (const l of String(corpo || '').split('\n')) {
+    if (!/^\s*[-•]/.test(l) && l.trim()) { const c = /^\s*SIAPE\b/i.test(l) ? 'SIAPE' : /^\s*INSS\b/i.test(l) ? 'INSS' : ''; vale = !c || c === conv; }
+    if (vale) out.push(l);
+  }
+  return out.join('\n');
+}
+// qual parte do guia vale para ESTE lead: pela etapa de Vendas; fora de Vendas (ou em etapa sem seção), pelo que a
+// conversa recente mostra — no máximo 3 seções
+const _IA_GUIA_PELA_CONVERSA = [
+  ['pagamento', /anuencia|valor em conta|creditad|caiu na conta|valor caiu/],
+  ['aguardando_margem', /liber\w+ a margem|banco credor|averb/],
+  ['saldo_chegou', /recebemos o saldo|saldo da parcela|libera o valor|autorizacao do refinanciamento|finalizou a portabilidade/],
+  ['aguardando_saldo', /saldo segue|previsto para chegar|aguardar o saldo|banco me ligou|ja recebeu o saldo/],
+  ['aceite', /aceite|biometria|selfie|desbloque|meu inss/],
+  ['documentos', /lista de (dados|documentos)|contracheque|\brg\b|\bcnh\b|endereco|dados para digit|sou ?gov|autorizacao/],
+  ['simulacao', /simulac|proposta|parcela|prazo|taxa|margem|portabilidade/],
+];
+const _IA_GUIA_DA_ETAPA = { simulacao: ['simulacao'], documentos: ['documentos'], aceite: ['aceite'], aguardando_saldo: ['aguardando_saldo'], saldo_chegou: ['saldo_chegou'], aguardando_margem: ['aguardando_margem'],
+  pagamento: ['pagamento'], finalizado: ['pagamento'], sem_resposta: ['sem_resposta', 'simulacao'] };
+function _iaGuiaParaPedido(secoes, chaveVendas, conv, msgs) {
+  if (!secoes || !secoes.length) return '';
+  let quais = (_IA_GUIA_DA_ETAPA[chaveVendas] || []).slice();
+  if (!quais.length) {
+    const reais = (msgs || []).filter(m => m && m.type !== 'note');
+    const txt = _iaGuiaNorm(reais.slice(-14).map(m => String(m.content || '') + ' ' + String(m.transcript || '')).join(' '));
+    quais = _IA_GUIA_PELA_CONVERSA.filter(x => x[1].test(txt)).map(x => x[0]).slice(0, 3);
+    const dela = reais.filter(m => m.direction === 'outbound' && String(m.type || 'text') !== 'template').length;
+    if (!quais.length || dela <= 2) quais = ['primeiro'].concat(quais.filter(x => x !== 'primeiro')).concat(quais.includes('simulacao') ? [] : ['simulacao']).slice(0, 3);
+  }
+  const pega = ch => secoes.filter(s => s.chave === ch);
+  const partes = [].concat(pega('geral'), ...quais.map(pega), pega('nunca'));
+  if (!partes.length) return '';
+  return partes.map(s => '[' + s.titulo + ']\n' + _iaGuiaDoConvenio(s.corpo, conv)).join('\n\n');
+}
+// os bots e rápidas que o guia cita, com o momento de cada um (a tabela "quando usar"; os demais: "conforme o guia")
+function _iaGuiaQuando(secoes, rapidas, bots) {
+  const out = { rapidas: {}, bots: {} };
+  const nA = x => _iaGuiaNorm(x).replace(/^\//, '').replace(/[\s-]+/g, '_');
+  const poe = (tipo, nome, desc) => {
+    if (tipo === 'bot') { const b = (bots || []).find(x => _iaGuiaNorm(x.nome) === _iaGuiaNorm(nome)); if (b && (!out.bots[b.id] || desc)) out.bots[b.id] = out.bots[b.id] && !desc ? out.bots[b.id] : 'conforme o guia de respostas' + (desc ? ': ' + desc : ''); }
+    else { const r = (rapidas || []).find(x => nA(x.atalho) === nA(nome)); if (r && (!out.rapidas[r.atalho] || desc)) out.rapidas[r.atalho] = out.rapidas[r.atalho] && !desc ? out.rapidas[r.atalho] : 'conforme o guia de respostas' + (desc ? ': ' + desc : ''); }
+  };
+  for (const s of (secoes || [])) for (const l of s.corpo.split('\n')) {
+    const itens = [...l.matchAll(/\[(bot|rapida):\s*([^\]]+)\]/g)];
+    if (!itens.length) continue;
+    let desc = '';
+    if (s.chave === 'quando') { const u = l.lastIndexOf(']:'); desc = u >= 0 ? l.slice(u + 2).trim().replace(/\.$/, '').slice(0, 110) : ''; }
+    for (const m of itens) poe(m[1], m[2].trim(), desc);
+  }
+  return out;
+}
+// 🚫 "Nunca sugerir" que dá para conferir aqui (o resto vai escrito no pedido): "senhor/senhora"; o bot ORIENTAÇÕES
+// quando o cliente diz que já fez essa portabilidade; "aguardar o saldo" antes do aceite (lead em Simulação/Documentos)
+function _iaNuncaDoGuia(it, ctx) {
+  if (!it) return false;
+  if (it.tipo === 'bot') return /^orientacoes$/.test(_iaGuiaNorm(it.nome)) && /\bja (fiz|fizemos|realizei|portei|foi feit[ao]|esta feit[ao])\b.{0,40}portabilidade|portabilidade.{0,40}\bja (foi|fiz|esta)\b/.test(_iaGuiaNorm(ctx && ctx.falaLead));
+  if (it.tipo !== 'texto') return false;
+  const t = _iaGuiaNorm(it.texto);
+  if (/\b(senhor|senhora|senhores|senhoras|sr|sra)\b/.test(t.replace(/\./g, ''))) return true;
+  if (/aguard\w+ o saldo/.test(t) && ctx && (ctx.chaveVendas === 'simulacao' || ctx.chaveVendas === 'documentos')) return true;
+  return false;
+}
+// no máximo UM emoji por mensagem: fica o primeiro
+function _iaUmEmoji(t) {
+  let n = 0;
+  return String(t || '').replace(/(?:\p{Extended_Pictographic}|\p{Regional_Indicator})(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*/gu, m => (++n === 1 ? m : '')).replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/gm, '');
+}
+// 👋 cumprimento do dia: ela ainda não falou HOJE nesta conversa e já tinha escrito antes (não é primeiro contato —
+// lá o bot de simulação já cumprimenta)
+function _iaSaudInfo(todas, agoraMs) {
+  const hoje = _iaDiaBRT(new Date(agoraMs || Date.now()).toISOString());
+  const minhas = (todas || []).filter(m => m && m.direction === 'outbound' && m.type !== 'note');
+  return { semFalaHoje: !minhas.some(m => (_iaDiaBRT(m.timestamp) || '') >= hoje), primeiroContato: !minhas.some(m => String(m.type || 'text') !== 'template') };
+}
 
 function _iaLinhasJsonl(txt) {
   const out = [];
@@ -11900,7 +12141,7 @@ const _iaCarimbo = x => { const d = Date.parse(x); return isNaN(d) ? String(x ||
 async function _iaMemoria(owner, semCache) {
   const k = owner || ' ', c = _iaMemCache[k];
   if (c && !semCache && Date.now() - c.t < 60000) return c;
-  const chaves = [_iaMemK(owner, 'estilo'), _iaMemK(owner, 'fluxo'), _iaMemK(owner, 'exemplos')];
+  const chaves = [_iaMemK(owner, 'estilo'), _iaMemK(owner, 'fluxo'), _iaMemK(owner, 'exemplos'), _iaMemK(owner, 'guia')]; // 📘 (v495) + guia
   // 💸 "semCache" (antes de gravar) NÃO baixa a memória inteira de novo: confere o carimbo updated_at
   // (uns 200 bytes) e só rebaixa se alguém gravou — a varredura gravava dezenas de exemplos por dia e
   // cada um puxava os 300 KB da memória (≈1 GB/mês de saída do Supabase)
@@ -11911,13 +12152,14 @@ async function _iaMemoria(owner, semCache) {
       if (ass === c.assinatura) { c.t = Date.now(); return c; } // nada mudou: a cópia da memória vale
     } catch (_) {}
   }
-  const m = { t: Date.now(), estilo: '', fluxo: '', exemplos: [], brutoExemplos: '', assinatura: '' };
+  const m = { t: Date.now(), estilo: '', fluxo: '', guia: '', exemplos: [], brutoExemplos: '', assinatura: '' };
   if (supabase) {
     try {
       const { data } = await supabase.from('settings').select('key, value, updated_at').in('key', chaves);
       for (const r of (data || [])) {
         if (r.key.endsWith('::estilo')) m.estilo = r.value || '';
         else if (r.key.endsWith('::fluxo')) m.fluxo = r.value || '';
+        else if (r.key.endsWith('::guia')) m.guia = r.value || '';
         else if (r.key.endsWith('::exemplos')) { m.brutoExemplos = r.value || ''; m.exemplos = _iaLinhasJsonl(r.value); }
       }
       m.assinatura = (data || []).map(r => r.key + '@' + _iaCarimbo(r.updated_at)).sort().join('|');
@@ -11929,7 +12171,7 @@ async function _iaMemoria(owner, semCache) {
 async function _iaMemoriaGrava(owner, parte, valor) {
   const quando = new Date().toISOString();
   // (v455) mudou o manual ou o estilo: as sugestões guardadas foram pensadas com a regra antiga — saem
-  if (parte === 'fluxo' || parte === 'estilo') { try { const p = (owner || ' ') + '|'; Object.keys(_iaSugCache).forEach(k => { if (k.startsWith(p)) delete _iaSugCache[k]; }); } catch (_) {} }
+  if (parte === 'fluxo' || parte === 'estilo' || parte === 'guia') { try { const p = (owner || ' ') + '|'; Object.keys(_iaSugCache).forEach(k => { if (k.startsWith(p)) delete _iaSugCache[k]; }); } catch (_) {} }
   await supabase.from('settings').upsert({ key: _iaMemK(owner, parte), value: String(valor || ''), updated_at: quando });
   // a cópia na memória recebe o que acabou de ser gravado (e o carimbo novo): a próxima leitura não baixa nada
   const k = owner || ' ', c = _iaMemCache[k];
@@ -12305,6 +12547,8 @@ function _iaEncurta(usr, nivel) {
   };
   tiraBloco('EXEMPLOS SÓ DE ESTILO'); cortaConversa(30);
   if (nivel >= 2) { tiraBloco('EXEMPLOS PARECIDOS COM A FALA DO LEAD'); tiraBloco('CORREÇÕES DELA'); tiraBloco('RESUMO DA PARTE ANTIGA DA CONVERSA'); cortaConversa(14); }
+  // 📘 (v495) o guia abre o pedido: no nível 2 ele também sai (só acontece no Groq, quando nem assim cabe)
+  if (nivel >= 2 && t.startsWith('### GUIA DE RESPOSTAS DELA')) { const j = t.indexOf('\n\n### '); if (j >= 0) t = t.slice(j + 2); }
   return t;
 }
 const _iaErroGrande = (e) => { const st = e && e.response && e.response.status; const em = String((e && e.response && e.response.data && e.response.data.error && e.response.data.error.message) || (e && e.message) || ''); return st === 413 || /request too large|reduce your message size|tokens per minute \(TPM\)/i.test(em); };
@@ -12640,8 +12884,8 @@ async function _iaCatalogo(owner) {
   try {
     const { data } = await supabase.from('settings').select('value').eq('key', 'quick_replies::' + (owner || ' ')).maybeSingle();
     const arr = data && data.value ? JSON.parse(data.value) : [];
-    out.rapidas = (Array.isArray(arr) ? arr : []).filter(r => r && r.title && r.message).slice(0, 40)
-      .map(r => ({ atalho: String(r.title).toLowerCase(), texto: String(r.message), previa: String(r.message).replace(/\s+/g, ' ').slice(0, 300), anexo: !!r.media_url })); // (a IA vê até 300 letras da rápida — era 90)
+    out.rapidas = (Array.isArray(arr) ? arr : []).filter(r => r && r.title && (r.message || r.media_url)).slice(0, 120) // 📘 (v495) rápida só com anexo (as listas, o vídeo do desbloqueio) também; 120 em vez de 40
+      .map(r => ({ atalho: String(r.title).toLowerCase(), texto: String(r.message || ''), previa: r.message ? String(r.message).replace(/\s+/g, ' ').slice(0, 300) : '(só o anexo' + (r.media_name ? ': ' + String(r.media_name).slice(0, 60) : '') + ')', anexo: !!r.media_url })); // (a IA vê até 300 letras da rápida — era 90)
   } catch (_) {}
   try {
     const { data } = await supabase.from('bots').select('id, name, active').eq('owner', owner || ' ');
@@ -12736,14 +12980,14 @@ function _iaExtraiItens(texto, rapidas, bots, soTexto) {
     if (b && typeof b === 'object') {
       // soTexto: a sugestão é só mensagem personalizada — atalho vira o TEXTO da resposta
       // rápida e bot é descartado (ela dispara pelo "/" e pelo "#" quando quiser)
-      if (b.rapida != null) { const r = (rapidas || []).find(x => norm(x.atalho) === norm(b.rapida)); if (r && !_iaTemLink(r.texto)) out.push(soTexto ? { tipo: 'texto', texto: r.texto } : { tipo: 'rapida', atalho: r.atalho, texto: r.texto, previa: r.previa, anexo: r.anexo }); continue; }
+      if (b.rapida != null) { const r = (rapidas || []).find(x => norm(x.atalho) === norm(b.rapida)); if (r && !_iaTemLink(r.texto) && (r.texto || !soTexto)) out.push(soTexto ? { tipo: 'texto', texto: r.texto } : { tipo: 'rapida', atalho: r.atalho, texto: r.texto, previa: r.previa, anexo: r.anexo }); continue; }
       if (b.bot != null) { if (soTexto) continue; const al = String(b.bot).trim().toLowerCase(); const bt = (bots || []).find(x => x.nome.toLowerCase() === al || x.id === String(b.bot)); if (bt) out.push({ tipo: 'bot', id: bt.id, nome: bt.nome }); continue; }
       continue;
     }
     const s = String(b || '').trim();
     if (!s) continue;
     // texto igualzinho a uma resposta rápida (ou "/atalho" escrito como texto) vira a rápida
-    const mAt = s.match(/^\/([\w-]+)$/); const r2 = (rapidas || []).find(x => (mAt && x.atalho === mAt[1].toLowerCase()) || x.texto.trim() === s);
+    const mAt = s.match(/^\/([\w-]+)$/); const r2 = (rapidas || []).find(x => (mAt && x.atalho === mAt[1].toLowerCase()) || (x.texto && x.texto.trim() === s));
     if (r2) { if (!_iaTemLink(r2.texto)) out.push(soTexto ? { tipo: 'texto', texto: r2.texto } : { tipo: 'rapida', atalho: r2.atalho, texto: r2.texto, previa: r2.previa, anexo: r2.anexo }); continue; }
     const limpo = _iaExtraiMensagens('{"mensagens":' + JSON.stringify([s]) + '}')[0]; // (já sem marcador e sem link)
     if (limpo) out.push({ tipo: 'texto', texto: limpo });
@@ -12907,7 +13151,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
   if (!treino && ult.account_id && await _ehContaPC(ult.account_id)) return { mensagens: [], definitivo: true, motivo: 'conversa do WhatsApp do PC — a IA fica de fora do número pessoal' }; // 💻 (v444)
   const chave = (owner || ' ') + '|' + phone + '|' + ult.id + '|' + ult.direction;
   const c = _iaSugCache[chave];
-  if (c && !forcar && !treino && Date.now() - c.t < IA_SUG_GUARDA_MS) { let _rp = []; try { _rp = (await _iaCatalogo(owner)).rapidas; } catch (_) {} return _iaComSaudacao(c.r, ult.timestamp, _rp); } // (v455: 3 h — a chave já muda a cada mensagem nova da conversa)
+  if (c && !forcar && !treino && Date.now() - c.t < IA_SUG_GUARDA_MS) { let _rp = []; try { _rp = (await _iaCatalogo(owner)).rapidas; } catch (_) {} return _iaComSaudacao(c.r, ult.timestamp, _rp, null, _iaSaudInfo(todas)); } // (v455: 3 h — a chave já muda a cada mensagem nova da conversa)
   // 🏁 (v464) UM PEDIDO SÓ POR VEZ para o mesmo ponto da conversa: o servidor adianta a sugestão quando a mensagem
   // chega e a tela pede a mesma ao abrir — os dois ao mesmo tempo faziam DUAS chamadas à IA e podiam dar respostas
   // diferentes (uma com a leitura da foto, a outra sem). Quem chega em segundo recebe a resposta do primeiro.
@@ -12984,6 +13228,12 @@ async function _iaSugere(owner, phone, forcar, opts) {
   const { rapidas, bots } = await _iaCatalogo(owner);
   // 🎯 texto pronto (rápida/bot) só entra na sugestão como ITEM, e só no momento que ela cadastrou
   const quando = await _iaQuando(owner);
+  // 📘 (v495) os bots e rápidas que o GUIA cita passam a ter momento (o que ELA cadastrou continua valendo primeiro)
+  const _guiaSecoes = _iaGuiaSecoes(_iaGuiaTexto(mem, owner));
+  try { const gq = _iaGuiaQuando(_guiaSecoes, rapidas, bots);
+    for (const k of Object.keys(gq.rapidas)) if (!String(quando.rapidas[k] || '').trim()) quando.rapidas[k] = gq.rapidas[k];
+    for (const k of Object.keys(gq.bots)) if (!String(quando.bots[k] || '').trim()) quando.bots[k] = gq.bots[k];
+  } catch (_) {}
   const fixos = await _iaTextosAutomaticos(owner);
   // 🧠 momentos APRENDIDOS: em que falas do lead ela disparou cada bot/rápida (marcadores na memória)
   const usos = { bots: {}, rapidas: {} };
@@ -13066,9 +13316,14 @@ async function _iaSugere(owner, phone, forcar, opts) {
         + ' — nunca responder como se o arquivo não tivesse vindo (ex.: "aguardo seu retorno" depois que ele já enviou).' : '') : '';
   const corrTxt = correcoes.map(e => 'Lead: ' + [].concat(e.lead || []).join(' | ').slice(0, 200) + '\nA IA sugeriu (ERRADO): ' + [].concat(e.sugerido || []).join(' | ').slice(0, 300) + '\nEla mandou (CERTO): ' + [].concat(e.resposta || []).join(' | ').slice(0, 300) + (e.motivo ? '\nPor quê (ela explicou): ' + String(e.motivo).slice(0, 300) : '')).join('\n---\n');
   const exEstiloTxt = exEstilo.map((e, i) => '--- Estilo ' + (i + 1) + ' ---\n' + [].concat(e.lead || []).map(x => 'Lead: ' + _iaMascaraExemplo(x)).join('\n') + '\n' + [].concat(e.resposta || []).map(x => 'Eu: ' + _iaMascaraExemplo(x)).join('\n')).join('\n');
-  let vendasTxt = ''; // 🧭 (v493) lead na etapa "Documentos" de Vendas: a sugestão é o próximo passo DESSA etapa
+  let _vChave = ''; // 📘 (v495) a etapa de Vendas do lead escolhe a parte do guia que vai no pedido
+  if (!treino) try { _vChave = (await _vendasMapa(owner)).porId[lead && lead.stage_id] || ''; } catch (_) {}
+  let guiaTxt = '';
+  try { guiaTxt = _iaGuiaParaPedido(_guiaSecoes, _vChave, formInfo.convenio || _convLead, todas); } catch (_) {}
+  let vendasTxt = ''; // 🧭 (v493) lead numa etapa de Vendas: a sugestão é o próximo passo DESSA etapa
   if (!treino) try { vendasTxt = await _vendasIaTxt(owner, phone, lead, _SO_TEXTO ? [] : rapidasCom.map(r => r.atalho), _SO_TEXTO ? [] : botsCom, todas); } catch (_) {}
-  const usr = catTxt + (exTxt ? '### COMO ELA RESPONDEU A OUTROS CLIENTES EM SITUAÇÃO PARECIDA (são OUTRAS pessoas, em outros dias: copie o JEITO de escrever e o PASSO da operação — nunca a situação, prazo, previsão, banco ou problema de lá; [DATA]/[VALOR]/[DIA] eram dados daquele cliente. Se o exemplo está em OUTRA etapa da operação que este cliente, ignore-o.)\n(linhas "Eu: ⏳ depois: …" são passos que ela manda HORAS depois, não na resposta de agora)\n(cada exemplo traz o que veio ANTES: use-o só se esse contexto bate com a conversa atual — "ok"/"sim" do lead pede resposta diferente conforme o que eu tinha dito antes)\n' + exTxt + '\n\n' : '### EXEMPLOS PARECIDOS COM A FALA DO LEAD\n(nenhum: a memória não tem caso parecido — responda ao assunto do lead com o estilo dela e o manual; não copie assunto de outros exemplos)\n\n')
+  const usr = (guiaTxt ? '### GUIA DE RESPOSTAS DELA (feito das respostas reais dela — quando o guia e um exemplo antigo divergirem, VALE O GUIA; onde o guia diz [bot: NOME] ou [rapida: /x], devolva o item {"bot":"NOME"} ou {"rapida":"/x"} e nunca o texto dele; trechos entre aspas são o jeito dela de dizer)\n' + guiaTxt + '\n\n' : '')
+    + catTxt + (exTxt ? '### COMO ELA RESPONDEU A OUTROS CLIENTES EM SITUAÇÃO PARECIDA (são OUTRAS pessoas, em outros dias: copie o JEITO de escrever e o PASSO da operação — nunca a situação, prazo, previsão, banco ou problema de lá; [DATA]/[VALOR]/[DIA] eram dados daquele cliente. Se o exemplo está em OUTRA etapa da operação que este cliente, ignore-o.)\n(linhas "Eu: ⏳ depois: …" são passos que ela manda HORAS depois, não na resposta de agora)\n(cada exemplo traz o que veio ANTES: use-o só se esse contexto bate com a conversa atual — "ok"/"sim" do lead pede resposta diferente conforme o que eu tinha dito antes)\n' + exTxt + '\n\n' : '### EXEMPLOS PARECIDOS COM A FALA DO LEAD\n(nenhum: a memória não tem caso parecido — responda ao assunto do lead com o estilo dela e o manual; não copie assunto de outros exemplos)\n\n')
     + (exEstiloTxt ? '### EXEMPLOS SÓ DE ESTILO (assunto DIFERENTE do atual — copie o jeito de escrever, nunca o conteúdo)\n' + exEstiloTxt + '\n\n' : '')
     + (corrTxt ? '### CORREÇÕES DELA (aprenda com o erro: não repita o que ela trocou)\n' + corrTxt + '\n\n' : '')
     + '### LEAD\nNome: ' + (nome || '(sem nome)') + '\nConvênio: ' + (formInfo.convenio || '(não identificado)') + '\nEtapa no pipeline: ' + (etapa || '(sem etapa)') + '\nEtiquetas: ' + ((lead && Array.isArray(lead.tags) && lead.tags.length) ? lead.tags.join(', ') : '(nenhuma)') + '\nNotas: ' + String((lead && lead.notes) || '(nenhuma)').slice(0, 1500)
@@ -13096,7 +13351,12 @@ async function _iaSugere(owner, phone, forcar, opts) {
     const linhas = agora.map(x => { const o = _iaItemTorto(x); return o ? o : x.replace(/\{nome\}/g, primeiro || '{nome}'); });
     texto = JSON.stringify({ assunto: 'regra ensinada', porque: 'Regra que você ensinou no treino' + (regra.em ? ' em ' + String(regra.em).split('-').reverse().join('/') : '') + ': ' + (regra.motivo || 'mesma fala do lead, mesma resposta') + (depois.length ? ' — Depois, quando for a hora: ' + depois.join(' · ') : ''), mensagens: linhas });
     model = 'regra-ensinada';
-  } else ({ texto, model } = await _iaChamaGroq(sys, usrFinal + (_fim ? '' : _iaTamanhoTxt(exemplos)), owner)); // 📏 (v478) no tamanho que ela usa
+  } else {
+    // 💰 (v495) teto do dia: chegou a IA_TETO_DIA sugestões pensadas hoje → para até amanhã (definitivo: a tela não insiste)
+    if (IA_TETO_DIA > 0 && (await _iaTetoUsadas(owner)) >= IA_TETO_DIA) return { mensagens: [], itens: [], definitivo: true, teto_dia: true, motivo: 'limite do dia: ' + IA_TETO_DIA + ' sugestões da IA (volta amanhã)' };
+    ({ texto, model } = await _iaChamaGroq(sys, usrFinal + (_fim ? '' : _iaTamanhoTxt(exemplos)), owner)); // 📏 (v478) no tamanho que ela usa
+    try { await _iaPlacarSoma(owner, ['ia']); } catch (_) {} // 💰 (v495) conta para o teto do dia (só depois que a IA respondeu)
+  }
   // 🎯 filtro dos itens: rápida/bot só com momento cadastrado; texto que é de rápida/bot vira o
   // item (se tem momento) ou cai fora (era isso que fazia a IA sugerir "Qualquer dúvida me aciona…" na hora errada)
   const brutosIt = _iaExtraiItens(texto, rapidas, bots, false);
@@ -13165,6 +13425,13 @@ async function _iaSugere(owner, phone, forcar, opts) {
     .map(it => it.tipo === 'texto' ? { ...it, texto: _iaSemPontoFinal(it.texto) } : it).filter(it => it.tipo !== 'texto' || it.texto); // (v454) nunca com ponto final
   // 🔗 (v479) última barreira: texto com link NUNCA sai na sugestão (nem de regra ensinada, nem de exemplo)
   itens = itens.filter(it => it.tipo !== 'texto' || !_iaTemLink(it.texto));
+  // 📘 (v495) "Nunca sugerir" do guia: um emoji por mensagem; sem "senhor/senhora"; ORIENTAÇÕES não vai para quem já
+  // fez a portabilidade; "aguardar o saldo" não vai antes do aceite
+  let _nuncaGuia = 0;
+  if (model !== 'regra-ensinada' && guiaTxt) {
+    itens = itens.map(it => it.tipo === 'texto' ? { ...it, texto: _iaUmEmoji(it.texto) } : it)
+      .filter(it => { const ruim = _iaNuncaDoGuia(it, { chaveVendas: _vChave, falaLead: textoLead }); if (ruim) _nuncaGuia++; return !ruim; });
+  }
   // ✂️ (v478) confirmação curta dela primeiro (não em regra ensinada, despedida ou pergunta do lead)
   const _curta = (model !== 'regra-ensinada' && !_fim && !_leadPergunta && itens.length) ? _iaCurtaDela(exemplos) : null;
   if (_curta) itens = _iaPoeCurtaPrimeiro(itens, _curta, primeiro);
@@ -13184,7 +13451,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
     momentos: itensSemRep.filter(it => it.tipo !== 'texto').map(it => ({ tipo: it.tipo, nome: it.tipo === 'rapida' ? '/' + it.atalho : it.nome, momento: it.tipo === 'rapida' ? _momento(String(quando.rapidas[it.atalho] || '').trim(), usos.rapidas[it.atalho]) : _momento(String(quando.bots[it.id] || '').trim(), usos.bots[it.id]) })),
     convenio: formInfo.convenio || '', convenio_fonte: formInfo.fonte || '', fichas_usadas: formInfo.fichas || 0,
     exemplos_de_outro_convenio: mem.exemplos.length - _exConv.length, // (v465) deixados de fora por serem do outro convênio (INSS × SIAPE)
-    fase: { etapa: etapa || '', vendas: vendasTxt ? 'documentos' : '', cobranca: /HOJE É DIA DE COBRANÇA/.test(vendasTxt), dias_uteis_desde_minha: _ultMinha ? _iaDiasUteis(_ultMinha.timestamp) : null, dias_uteis_desde_inicio: _pri ? _iaDiasUteis(_pri.timestamp) : null, resumo_antigo: !!resumoAntigo, mensagens_lidas: msgs.length + antigas.length },
+    fase: { etapa: etapa || '', vendas: _vChave || '', guia: guiaTxt ? guiaTxt.split('\n').filter(l => /^\[.+\]$/.test(l)).map(l => l.slice(1, -1)) : [], nunca_do_guia: _nuncaGuia, cobranca: /HOJE É DIA DE COBRANÇA/.test(vendasTxt), dias_uteis_desde_minha: _ultMinha ? _iaDiasUteis(_ultMinha.timestamp) : null, dias_uteis_desde_inicio: _pri ? _iaDiasUteis(_pri.timestamp) : null, resumo_antigo: !!resumoAntigo, mensagens_lidas: msgs.length + antigas.length },
     modelo: model, tempo_ms: Date.now() - _t0,
   };
   console.log('IA sugestão em ' + ((Date.now() - _t0) / 1000).toFixed(1) + ' s (' + model + ', ' + (usr.length / 4 | 0) + ' tokens aprox.)');
@@ -13200,7 +13467,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
   if (_curta) r.explicacao.confirmacao_curta = _curta.texto;
   if (treino) return r;
   try { if (ult.direction !== 'outbound') _iaPontoSug(owner, phone, itens.length); } catch (_) {} // 📊 (v478)
-  return _iaComSaudacao(r, ult.timestamp, rapidas); // 👋 (v478) retomando em outro dia: a saudação dela entra na frente
+  return _iaComSaudacao(r, ult.timestamp, rapidas, null, _iaSaudInfo(todas)); // 👋 (v478) retomando em outro dia: a saudação dela entra na frente
 }
 
 // 🧹 Limpa da memória o que já tinha sido aprendido NA CONVERSA DE TESTE. A chave de cada
@@ -13261,7 +13528,7 @@ app.get('/ia/status', async (req, res) => {
   try {
     const m = await _iaMemoria(req.owner);
     const nov = await _iaNovidades(req.owner);
-    res.json({ ligada: await _iaSugLigada(req.owner), chave: _iaTemChave(), provedores: _iaProvedores(req.owner).map(p => p.nome), model: _cfg('ia_sug_model', req.owner) || IA_SUG_MODELOS[0], cota: _iaCotaResumo(),
+    res.json({ ligada: await _iaSugLigada(req.owner), chave: _iaTemChave(), provedores: _iaProvedores(req.owner).map(p => p.nome), model: _cfg('ia_sug_model', req.owner) || IA_SUG_MODELOS[0], cota: _iaCotaResumo(), teto_dia: { teto: IA_TETO_DIA, usadas: await _iaTetoUsadas(req.owner) },
       memoria: { estilo: !!m.estilo, fluxo: !!m.fluxo, exemplos: m.exemplos.length, aprendidos: m.exemplos.filter(e => e.origem).length, novidades: nov.length },
       placar: { dias7: _iaPlacar(m.exemplos, 7), dias30: _iaPlacar(m.exemplos, 30), real: await _iaPlacarResumo(req.owner) }, bancos: _iaBancosAtuais(req.owner), fichas: _iaFichas(req.owner), fones_ignorados: String(_cfg('ia_fones_teste', req.owner) || '') });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -13335,7 +13602,7 @@ app.get('/ia/memoria', async (req, res) => {
   if (!_soContaIA(req, res)) return;
   if (!_exigeLogin(req, res)) return;
   const m = await _iaMemoria(req.owner, true);
-  res.json({ estilo: m.estilo, fluxo: m.fluxo, exemplos: m.brutoExemplos, n_exemplos: m.exemplos.length });
+  res.json({ estilo: m.estilo, fluxo: m.fluxo, guia: _iaGuiaTexto(m, req.owner), guia_padrao: !String(m.guia || '').trim(), exemplos: m.brutoExemplos, n_exemplos: m.exemplos.length });
 });
 // PUT /ia/memoria — importa (substitui) as partes enviadas: { estilo?, fluxo?, exemplos? }
 app.put('/ia/memoria', async (req, res) => {
@@ -13344,7 +13611,7 @@ app.put('/ia/memoria', async (req, res) => {
   if (!supabase) return res.status(500).json({ error: 'sem banco' });
   const b = req.body || {}; const feito = {};
   try {
-    for (const parte of ['estilo', 'fluxo', 'exemplos']) {
+    for (const parte of ['estilo', 'fluxo', 'guia', 'exemplos']) {
       if (b[parte] === undefined) continue;
       let v = String(b[parte] || '');
       if (v.length > 2_000_000) return res.status(413).json({ error: parte + ' grande demais' });
@@ -17840,4 +18107,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
