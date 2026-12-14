@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 489;
+const SERVER_VER = 491;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -5642,15 +5642,98 @@ app.delete("/tasks/:id", async (req, res) => {
   res.json({ success: true });
 });
 
+// 📵 (v490) BLACK LIST — REGRA DE 6 MESES. Ela (11/12, com a planilha BLACK_LIST.xlsm): "Eu queria que automaticamente
+// quando eu colocasse um lead com a etiqueta 6 meses o número e nome do cliente fossem para o black list para a regra
+// de 6 meses". A planilha mora no PC dela (OneDrive\UTEIS\BLACK_LIST.xlsm) e quem grava nela é o FILAZ Assistente.
+// Aqui: quando a etiqueta "6 meses" ENTRA num lead (à mão, em massa, por bot ou por ação de etapa), nome + número vão
+// para uma fila (settings bl6m::<dono>); o Assistente busca (GET /bl6m/fila), grava na planilha e confirma
+// (POST /bl6m/feito). Só na conta dela. Tirar a etiqueta NÃO tira ninguém da planilha; pôr de novo renova os 6 meses.
+const _ehTag6m = t => /^6 ?mes(es)?$/.test(_semAcento(t).replace(/\s+/g, ' ').trim());
+const _tem6m = tags => Array.isArray(tags) && tags.some(_ehTag6m);
+const _BL6M_AVISA_MS = Number(process.env.BL6M_AVISA_MS != null ? process.env.BL6M_AVISA_MS : 3 * 3600000);
+async function _bl6mLe(owner) {
+  let o = null;
+  try { const { data } = await supabase.from('settings').select('value').eq('key', 'bl6m::' + (owner || ' ')).maybeSingle(); o = JSON.parse((data && data.value) || '{}'); } catch (_) {}
+  if (!o || typeof o !== 'object' || Array.isArray(o)) o = {};
+  return { fila: Array.isArray(o.fila) ? o.fila : [], feitos: Array.isArray(o.feitos) ? o.feitos : [], aviso: Number(o.aviso) || 0, erro: o.erro || null };
+}
+const _bl6mVez = {}; // ler-mudar-gravar, uma mudança por vez por dono
+function _bl6mMuda(owner, fn) {
+  const k = owner || ' ';
+  const pr = (_bl6mVez[k] || Promise.resolve()).catch(() => {}).then(async () => {
+    const v = await _bl6mLe(owner); fn(v);
+    v.fila = v.fila.slice(-500); v.feitos = v.feitos.slice(0, 300);
+    await supabase.from('settings').upsert({ key: 'bl6m::' + k, value: JSON.stringify(v), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    return v;
+  });
+  _bl6mVez[k] = pr;
+  return pr;
+}
+// A etiqueta ENTROU agora (antes não tinha, depois tem)? → o lead vai para a fila da BLACK LIST
+async function _bl6mEtiqueta(owner, phone, antes, depois) {
+  try {
+    if (!supabase || !owner || owner !== _CONTA_IA) return false;
+    if (!_tem6m(depois) || _tem6m(antes)) return false;
+    const fone = String(phone || '').replace(/\D/g, '');
+    if (!fone || /^0000/.test(fone)) return false; // conversa do WhatsApp do PC sem número de verdade: não há o que bloquear
+    let nome = '';
+    try { const { data: c } = await supabase.from('contacts').select('name').eq('phone', phone).eq('owner', owner).maybeSingle(); nome = String((c && c.name) || '').trim(); } catch (_) {}
+    await _bl6mMuda(owner, v => { v.fila = v.fila.filter(x => x.fone !== fone); v.fila.push({ fone, nome, em: new Date().toISOString() }); });
+    console.log('📵 BLACK LIST 6 meses: lead na fila (' + fone + ')');
+    return true;
+  } catch (e) { console.error('bl6m (etiqueta):', e.message); return false; }
+}
+app.get('/bl6m/fila', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase || req.owner !== _CONTA_IA) return res.json({ fila: [] });
+  try { const v = await _bl6mLe(req.owner); res.json({ fila: v.fila.slice(0, 200) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+// { feitos:[{ fone, em, r:'novo'|'atualizado'|'permanente', ate:'dd/mm/aaaa' }], erro? } — só sai da fila o que o Assistente GRAVOU
+app.post('/bl6m/feito', async (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  if (!supabase || req.owner !== _CONTA_IA) return res.json({ ok: true, fila: 0 });
+  const feitos = Array.isArray(req.body && req.body.feitos) ? req.body.feitos : [];
+  const erro = String((req.body && req.body.erro) || '').slice(0, 200);
+  try {
+    const v = await _bl6mMuda(req.owner, w => {
+      for (const f of feitos) {
+        const fone = String((f && f.fone) || '').replace(/\D/g, ''); if (!fone) continue;
+        const i = w.fila.findIndex(x => x.fone === fone && (!f.em || x.em === f.em)); if (i < 0) continue; // a etiqueta foi posta de novo depois: fica na fila
+        const it = w.fila.splice(i, 1)[0];
+        w.feitos.unshift({ fone, nome: it.nome, em: it.em, feito: new Date().toISOString(), r: String(f.r || '').slice(0, 20), ate: String(f.ate || '').slice(0, 12) });
+      }
+      if (erro) w.erro = { txt: erro, em: new Date().toISOString() }; else if (feitos.length) w.erro = null;
+    });
+    res.json({ ok: true, fila: v.fila.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Fila parada há horas (Assistente fechado, planilha aberta…): ela fica sabendo — um aviso por dia
+async function _bl6mVigia() {
+  try {
+    if (!supabase) return;
+    const v = await _bl6mLe(_CONTA_IA);
+    const velhos = v.fila.filter(x => Date.now() - Date.parse(x.em) > _BL6M_AVISA_MS).length;
+    if (!velhos || Date.now() - v.aviso < 24 * 3600000) return;
+    await _bl6mMuda(_CONTA_IA, w => { w.aviso = Date.now(); });
+    await addNotice(_CONTA_IA, velhos + ' lead(s) com a etiqueta "6 meses" ainda não entraram na BLACK_LIST' + (v.erro && v.erro.txt ? ' (' + v.erro.txt + ')' : '')
+      + '. Deixe o FILAZ Assistente aberto no PC e feche a planilha BLACK_LIST se ela estiver aberta: eles entram sozinhos.', 'bl6m-parado', { tipo: 'erro' });
+  } catch (e) { console.error('bl6m (vigia):', e.message); }
+}
+setInterval(() => { _soMaestro(_bl6mVigia)().catch(() => {}); }, Math.max(300, Number(process.env.BL6M_VIGIA_MS != null ? process.env.BL6M_VIGIA_MS : 30 * 60000)));
+
 // ── Tags por contato ──
 app.put("/contacts/:phone/tags", async (req, res) => {
   if (!supabase) return res.status(500).json({ error: "Supabase não configurado" });
   const { tags } = req.body;
   if (!Array.isArray(tags)) return res.status(400).json({ error: "tags deve ser array" });
+  let _antes6m = null; // 📵 (v490)
+  if (req.owner === _CONTA_IA && _tem6m(tags)) { try { const { data: _c6 } = await supabase.from("contacts").select("tags").eq("phone", req.params.phone).eq("owner", req.owner).maybeSingle(); _antes6m = (_c6 && _c6.tags) || []; } catch (_) { _antes6m = []; } }
   const { error } = await supabase
     .from("contacts").update({ tags }).eq("phone", req.params.phone).eq("owner", req.owner || ' ');
   if (error) return res.status(500).json({ error: error.message });
-  res.json({ success: true });
+  const _foi6m = _antes6m ? await _bl6mEtiqueta(req.owner, req.params.phone, _antes6m, tags) : false;
+  res.json(_foi6m ? { success: true, bl6m: true } : { success: true });
 });
 
 // ── Atualiza o nome do contato/lead ──
@@ -8732,6 +8815,7 @@ app.put("/contacts/bulk-tags", async (req, res) => {
     for (const t of entram) if (!lista.some(x => _ch(x) === _ch(t))) lista.push(t);
     if (lista.length !== antes.length || lista.some((t, i) => t !== antes[i])) mexidos++;
     await supabase.from("contacts").update({ tags: lista }).eq("phone", phone).eq("owner", req.owner || ' ');
+    await _bl6mEtiqueta(req.owner, phone, antes, lista); // 📵 (v490)
   }
   res.json({ success: true, leads: mexidos, adicionadas: entram.length, removidas: saem.length });
 });
@@ -9803,7 +9887,7 @@ async function _executaPassoSilencioso(node, run) {
     let tags = Array.isArray(ct?.tags) ? ct.tags.slice() : [];
     (cfg.add || []).forEach(t => { if (t && !tags.includes(t)) tags.push(t); });
     if (cfg.remove?.length) tags = tags.filter(t => !cfg.remove.includes(t));
-    await supabase.from('contacts').update({ tags }).eq('phone', phone).eq('owner', OW);
+    await supabase.from('contacts').update({ tags }).eq('phone', phone).eq('owner', OW); await _bl6mEtiqueta(OW, phone, ct && ct.tags, tags); /* 📵 (v490) */
     return;
   }
   if (node.type === 'move_stage' && cfg.stage_id) { await supabase.from('contacts').update({ stage_id: cfg.stage_id }).eq('phone', phone).eq('owner', OW); return; }
@@ -10076,7 +10160,7 @@ async function processNode(run, depth=0) {
     let tags = Array.isArray(ct?.tags) ? ct.tags.slice() : [];
     (cfg.add||[]).forEach(t => { if (t && !tags.includes(t)) tags.push(t); });
     if (cfg.remove?.length) tags = tags.filter(t => !cfg.remove.includes(t));
-    await supabase.from('contacts').update({ tags }).eq('phone',phone).eq('owner',OW);
+    await supabase.from('contacts').update({ tags }).eq('phone',phone).eq('owner',OW); await _bl6mEtiqueta(OW, phone, ct && ct.tags, tags); /* 📵 (v490) */
     const nxt = await getNextNodeId(nodeId, null);
     if (nxt) { await supabase.from('bot_runs').update({ current_node_id:nxt, updated_at:new Date().toISOString() }).eq('id',runId); await processNode({...run,current_node_id:nxt}, depth+1); }
     else await stopRun(runId,'completed');
@@ -10717,7 +10801,7 @@ async function _execAcaoEtapa(a, phone, stageId, owner, depth = 0) {
           let tags = Array.isArray(ct?.tags) ? ct.tags.slice() : [];
           (a.add || []).forEach(t => { if (t && !tags.includes(t)) tags.push(t); });
           if (a.remove && a.remove.length) tags = tags.filter(t => !a.remove.includes(t));
-          await supabase.from('contacts').update({ tags }).eq('phone', phone).eq('owner', OW);
+          await supabase.from('contacts').update({ tags }).eq('phone', phone).eq('owner', OW); await _bl6mEtiqueta(OW, phone, ct && ct.tags, tags); /* 📵 (v490) */
           await _logAuto(owner, { phone, nome: nomeLead, stage_id: stageId, tipo: 'tags', texto: 'Etiquetas: ' + ((a.add||[]).map(t=>'+'+t).join(' ') + ' ' + (a.remove||[]).map(t=>'−'+t).join(' ')).trim() });
         } else if (a.type === 'move_stage' && a.stage_id && a.stage_id !== stageId) {
           await supabase.from('contacts').update({ stage_id: a.stage_id }).eq('phone', phone).eq('owner', OW);
@@ -13434,6 +13518,7 @@ async function addTagToContact(phone, owner, tag) {
   if (!tags.includes(tag)) {
     tags.push(tag);
     await supabase.from('contacts').update({ tags }).eq('phone', phone).eq('owner', owner || ' ');
+    await _bl6mEtiqueta(owner, phone, ct && ct.tags, tags); // 📵 (v490)
   }
 }
 
@@ -14299,6 +14384,7 @@ const CHAVES_POR_CONTA = new Set([
   'faq_enabled', 'faq_mode', 'faq_accounts', 'faq_delay_seconds', 'faq_ai_model',
   'wrongperson_enabled', 'wrongperson_triggers', 'wrongperson_tag', 'wrongperson_answer',
   'tmpl_alias', // apelidos dos modelos da API (nome só no CRM)
+  'tmpl_fav',   // ⭐ (v491) modelos favoritos por número, na janela "Enviar modelo" do chat ({ idDoNúmero: [idDoModelo, …] })
   'sheets_sync', // planilha do Google ligada ao pipeline (importação de leads)
   'drip_rules',  // gotejamento: mover leads aos poucos de uma etapa para outra
   'drip_hist',   // histórico do gotejamento: os últimos 200 leads movidos (hora, lead, regra)
