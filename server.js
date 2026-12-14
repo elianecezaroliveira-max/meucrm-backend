@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 492;
+const SERVER_VER = 494;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -5828,11 +5828,18 @@ app.post("/contacts/import", async (req, res) => {
     const novos = toInsert.filter(c => !ja.has(c.phone)).length;
     if (novos && await _leadsBarra(req, res, novos)) return;
   }
-  const { error } = await supabase.from("contacts").upsert(toInsert, { onConflict: "owner,phone" });
-  if (error) return res.status(500).json({ error: error.message });
-  const por_etapa = {}; for (const c of toInsert) { const k = c.stage_id ? String(c.stage_id) : 'sem'; por_etapa[k] = (por_etapa[k] || 0) + 1; }
-  console.log(`${toInsert.length} contatos importados`);
-  res.json({ success: true, count: toInsert.length, por_etapa });
+  // 🛡️ (v494) quem está em Vendas Portabilidade não é tocado pela importação (nem etapa, nem nome)
+  let _naVenda;
+  try { _naVenda = await _vendasQuemEsta(req.owner); } catch (e) { return res.status(500).json({ error: e.message }); }
+  const gravar = _naVenda.size ? toInsert.filter(c => !phoneVariants(c.phone).some(f => _naVenda.has(f))) : toInsert;
+  const em_vendas = toInsert.length - gravar.length;
+  if (gravar.length) {
+    const { error } = await supabase.from("contacts").upsert(gravar, { onConflict: "owner,phone" });
+    if (error) return res.status(500).json({ error: error.message });
+  }
+  const por_etapa = {}; for (const c of gravar) { const k = c.stage_id ? String(c.stage_id) : 'sem'; por_etapa[k] = (por_etapa[k] || 0) + 1; }
+  console.log(`${gravar.length} contatos importados` + (em_vendas ? ` (${em_vendas} em Vendas, não mexidos)` : ''));
+  res.json({ success: true, count: gravar.length, em_vendas, por_etapa });
 });
 
 // 🔐 As rotas do n8n agora EXIGEM o token de integração (Configurações →
@@ -5859,8 +5866,9 @@ async function _importarLeads(items, owner, opts) {
   const onProg = typeof opts.onProgress === 'function' ? opts.onProgress : null;
   let _idx = 0;
   const stageCache = {};
-  let imported = 0, atualizados = 0, pulados = 0;
+  let imported = 0, atualizados = 0, pulados = 0, emVendas = 0;
   const errors = [];
+  const _naVenda = await _vendasQuemEsta(owner); // 🛡️ (v494) quem está em Vendas Portabilidade não é tocado pela importação
   const porEtapa = {}; const nomeEtapa = {}; // 📊 quantos leads foram para cada etapa (o app mostra enquanto importa)
   let existentes = null;
   // 📏 limite de leads do plano: precisa saber quem já existe para contar só os novos
@@ -5888,6 +5896,7 @@ async function _importarLeads(items, owner, opts) {
     _idx++;
     if (onProg) { try { onProg({ feitos: _idx, importados: imported, pulados, erros: errors.length, por_etapa: Object.assign({}, porEtapa) }); } catch (_) {} }
     if (phone.length < 8) { errors.push({ phone, error: "telefone inválido" }); continue; }
+    if (_naVenda.size && phoneVariants(phone).some(f => _naVenda.has(f))) { emVendas++; continue; } // 🛡️ (v494) fica onde está
     if (existentes && existentes.has(phone)) { pulados++; continue; }
     if (restantes != null && !jaExistem.has(phone)) {
       if (restantes <= 0) { barradosPorLimite++; if (barradosPorLimite === 1) errors.push({ phone, error: 'limite de ' + _fmtN(limiteLeads) + ' leads do plano atingido — os demais novos não foram cadastrados' }); continue; }
@@ -5911,7 +5920,7 @@ async function _importarLeads(items, owner, opts) {
     const { error: e } = await supabase.from("contacts").upsert(row, { onConflict: "owner,phone" });
     if (e) errors.push({ phone, error: e.message }); else { imported++; const k = stage_id ? (nomeEtapa[String(stage_id)] || String(stage_id)) : 'sem etapa'; porEtapa[k] = (porEtapa[k] || 0) + 1; }
   }
-  return { imported, atualizados, pulados, errors, por_etapa: porEtapa, barrados_por_limite: barradosPorLimite };
+  return { imported, atualizados, pulados, em_vendas: emVendas, errors, por_etapa: porEtapa, barrados_por_limite: barradosPorLimite };
 }
 
 app.post("/import/lead", async (req, res) => {
@@ -6637,11 +6646,11 @@ async function _sheetsSincronizar(owner, motivo, opcoes) {
     const _pular = !!(opcoes && opcoes.pularExistentes);
     const r = await _importarLeads(linhas, owner, { soNovos: _pular || !cfg.atualizar_etapa,
       onProgress: p => Object.assign(_sheetsProg[owner], p) });
-    cfg.last = { quando: new Date().toISOString(), motivo: motivo || 'manual', linhas: linhas.length, importados: r.imported, pulados: r.pulados, erros: r.errors.length, ms: Date.now() - ini };
+    cfg.last = { quando: new Date().toISOString(), motivo: motivo || 'manual', linhas: linhas.length, importados: r.imported, pulados: r.pulados, em_vendas: r.em_vendas || 0, erros: r.errors.length, ms: Date.now() - ini };
     await _sheetsSalvaCfg(owner, cfg);
-    console.log(`📊 Planilha (${owner}, ${motivo}): ${linhas.length} linha(s), ${r.imported} importado(s), ${r.pulados} já existiam`);
+    console.log(`📊 Planilha (${owner}, ${motivo}): ${linhas.length} linha(s), ${r.imported} importado(s), ${r.pulados} já existiam` + (r.em_vendas ? `, ${r.em_vendas} em Vendas (não mexidos)` : ''));
     const resultado = { ok: true, ...cfg.last, detalhes_erros: r.errors.slice(0, 10) };
-    Object.assign(_sheetsProg[owner], { fase: 'concluido', feitos: linhas.length, importados: r.imported, pulados: r.pulados, erros: r.errors.length, por_etapa: r.por_etapa || {}, done: true, resultado });
+    Object.assign(_sheetsProg[owner], { fase: 'concluido', feitos: linhas.length, importados: r.imported, pulados: r.pulados, em_vendas: r.em_vendas || 0, erros: r.errors.length, por_etapa: r.por_etapa || {}, done: true, resultado });
     return resultado;
   } catch (e) {
     cfg.last = { quando: new Date().toISOString(), motivo: motivo || 'manual', erro: e.message };
@@ -6690,13 +6699,17 @@ app.get('/sheets/preview', async (req, res) => {
       for (const c of (data || [])) existentes.set(c.phone, c);
     }
     const stNome = {}; for (const st of (sts || [])) stNome[st.id] = st.name;
-    let novos = 0, jaExistem = 0, invalidos = 0, semEtapa = 0;
+    let novos = 0, jaExistem = 0, invalidos = 0, semEtapa = 0, emVendas = 0;
     const vistos = new Set();
+    const _naVenda = await _vendasQuemEsta(req.owner); // 🛡️ (v494)
+    const _nomeVenda = {}; VENDAS_ETAPAS.forEach(e => { _nomeVenda[e.chave] = e.nome; });
     const itens = linhas.map((l, i) => {
       const phone = String(l.phone || '').replace(/\D/g, '');
       const extId = String(l.id || '').replace(/^=+\s*/, '').trim();
       const st = stPorExt[extId];
       let situacao;
+      const _fv = phone.length >= 8 && _naVenda.size ? phoneVariants(phone).find(f => _naVenda.has(f)) : null;
+      if (_fv && !vistos.has(phone)) { vistos.add(phone); emVendas++; return { linha: i + 2, name: l.name || '', phone, id: extId, etapa: 'fica em Vendas ▸ ' + (_nomeVenda[_naVenda.get(_fv)] || 'Vendas Portabilidade'), situacao: 'vendas', etapa_atual: '', nome_atual: '' }; }
       if (phone.length < 8) { situacao = 'invalido'; invalidos++; }
       else if (vistos.has(phone)) { situacao = 'repetido'; }
       else if (existentes.has(phone)) { situacao = 'existe'; jaExistem++; }
@@ -6710,7 +6723,7 @@ app.get('/sheets/preview', async (req, res) => {
       return { linha: i + 2, name: l.name || '', phone, id: extId, etapa: st ? st.name : (extId ? 'ID não encontrado' : '(sem etapa)'),
         situacao, etapa_atual: ex ? (stNome[ex.stage_id] || '') : '', nome_atual: nomeHoje };
     });
-    res.json({ total: linhas.length, novos, ja_existem: jaExistem, invalidos, sem_etapa: semEtapa,
+    res.json({ total: linhas.length, novos, ja_existem: jaExistem, em_vendas: emVendas, invalidos, sem_etapa: semEtapa,
       atualizar_etapa: !!cfg.atualizar_etapa, itens: itens.slice(0, 500), truncado: itens.length > 500 });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -7803,12 +7816,298 @@ app.post("/send-template", async (req, res) => {
 
 // ── Pipeline / Kanban ──
 
+// ── 🧭 (v493) SEGUNDO PIPELINE: "Vendas Portabilidade" ─────────────────────────────────────────────────────────
+// Ela (14/12): "Quero criar, sem mexer no pipeline de disparo que já existe, um segundo pipeline chamado 'Vendas
+// Portabilidade'"; "Comece só pela etapa 2 (Documentos), com as duas listas, INSS e SIAPE". No mesmo dia ela mandou o
+// fluxo real, com 9 etapas (aprovado): Simulação enviada → Documentos → Aceite enviado → Aguardando saldo → Saldo
+// chegou → Aguardando margem → Pagamento → Finalizado, e "Sem resposta" (7 dias parado nas etapas 1 a 3).
+// • As 9 etapas são linhas NORMAIS de pipeline_stages (nenhuma tabela ou coluna nova). O que diz que uma etapa é de
+//   Vendas é o ID externo dela ("vendas-documentos"…): criar de novo nunca duplica, e renomear não desmancha.
+// • Um lead tem UMA etapa: ao entrar em Vendas ele sai do disparo (combinado com ela). De onde ele veio fica guardado
+//   em settings vendas::<dona> (para devolver mais tarde), junto com a lista enviada e o convênio que ela escolheu.
+// • Nesta entrega só "Documentos" tem comportamento: o lead entra quando ELA envia a lista (/lista, /lista_inss,
+//   /lista_siape ou um bot de LISTA) e ganha a etiqueta "digitar" ("ao enviar a lista (INSS ou SIAPE) entra a etiqueta
+//   'digitar'"). "Se o cliente não mandar os dados, no dia seguinte a IA sugere a cobrança": o cartão fica marcado e a
+//   IA sugere — quem envia é ela. Nada é enviado sozinho e a automação de etapa não roda nessa entrada.
+// • Só na conta principal (a mesma da IA); nas outras contas nada muda.
+const VENDAS_NOME = 'Vendas Portabilidade';
+const VENDAS_ETAPAS = [
+  { chave: 'simulacao', nome: 'Simulação enviada' },
+  { chave: 'documentos', nome: 'Documentos' },
+  { chave: 'aceite', nome: 'Aceite enviado' },
+  { chave: 'aguardando_saldo', nome: 'Aguardando saldo' },
+  { chave: 'saldo_chegou', nome: 'Saldo chegou' },
+  { chave: 'aguardando_margem', nome: 'Aguardando margem' },
+  { chave: 'pagamento', nome: 'Pagamento' },
+  { chave: 'finalizado', nome: 'Finalizado' },
+  { chave: 'sem_resposta', nome: 'Sem resposta' },
+];
+const VENDAS_ADIANTE = ['aceite', 'aguardando_saldo', 'saldo_chegou', 'aguardando_margem', 'pagamento']; // depois de "Documentos"
+const VENDAS_POS = 1000; // sempre depois das etapas do disparo
+const _vendasIds = {}, _vendasMem = {}, _vendasVez = {}, _vendasPronto = {};
+const _vendasDona = (owner) => !!owner && owner === _CONTA_IA;
+// quais linhas de pipeline_stages são de Vendas (pelo ID externo)
+function _vendasDeLinhas(owner, linhas) {
+  const porChave = {}, porId = {};
+  for (const s of (linhas || [])) {
+    const m = /^vendas-([a-z_]+)$/.exec(String((s && s.external_id) || ''));
+    if (m && VENDAS_ETAPAS.some(e => e.chave === m[1]) && !porChave[m[1]]) { porChave[m[1]] = s.id; porId[s.id] = m[1]; }
+  }
+  return (_vendasIds[owner || ' '] = { porChave, porId });
+}
+async function _vendasMapa(owner, fresco) {
+  if (!_vendasDona(owner) || !supabase) return { porChave: {}, porId: {} };
+  if (!fresco && _vendasIds[owner]) return _vendasIds[owner];
+  const { data, error } = await supabase.from('pipeline_stages').select('id, external_id').eq('owner', owner);
+  if (error) throw new Error(error.message);
+  return _vendasDeLinhas(owner, data);
+}
+// cria as etapas que faltam. Não conseguiu LER as etapas → não cria nada (criaria em dobro).
+let _vendasGarantindo = null;
+function _vendasGarante(owner) {
+  if (!_vendasDona(owner) || !supabase) return Promise.resolve({ porChave: {}, porId: {} });
+  if (_vendasGarantindo) return _vendasGarantindo;
+  _vendasGarantindo = (async () => {
+    let m = await _vendasMapa(owner, true);
+    const faltam = VENDAS_ETAPAS.map((e, i) => ({ e, i })).filter(x => !m.porChave[x.e.chave]);
+    if (faltam.length) {
+      const { error } = await supabase.from('pipeline_stages').insert(faltam.map(x => ({ name: x.e.nome, position: VENDAS_POS + x.i, owner, external_id: 'vendas-' + x.e.chave })));
+      if (error) throw new Error(error.message);
+      m = await _vendasMapa(owner, true);
+      console.log('🧭 Pipeline "' + VENDAS_NOME + '": ' + faltam.length + ' etapa(s) criada(s)');
+    }
+    _vendasPronto[owner] = true;
+    return m;
+  })().finally(() => { _vendasGarantindo = null; });
+  return _vendasGarantindo;
+}
+// o que se sabe de cada lead em Vendas: { fone: { de, em, lista, listaEm, via, conv } }
+async function _vendasLe(owner) {
+  const k = owner || ' ';
+  if (_vendasMem[k]) return _vendasMem[k];
+  const { data, error } = await supabase.from('settings').select('value').eq('key', 'vendas::' + k).maybeSingle();
+  if (error) throw new Error(error.message); // não li: não ponho um mapa vazio por cima do que existe
+  let o = {}; try { o = JSON.parse((data && data.value) || '{}'); } catch (_) {}
+  const leads = (o && o.leads && typeof o.leads === 'object' && !Array.isArray(o.leads)) ? o.leads : {};
+  return (_vendasMem[k] = { leads });
+}
+function _vendasMuda(owner, fn) { // ler-mudar-gravar, uma mudança por vez
+  const k = owner || ' ';
+  const pr = (_vendasVez[k] || Promise.resolve()).catch(() => {}).then(async () => {
+    const v = await _vendasLe(owner); fn(v);
+    const fs = Object.keys(v.leads);
+    if (fs.length > 5000) fs.sort((a, b) => ((v.leads[a] || {}).em || 0) - ((v.leads[b] || {}).em || 0)).slice(0, fs.length - 5000).forEach(f => { delete v.leads[f]; });
+    const { error } = await supabase.from('settings').upsert({ key: 'vendas::' + k, value: JSON.stringify({ leads: v.leads }), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    if (error) throw new Error(error.message);
+    return v;
+  });
+  _vendasVez[k] = pr;
+  return pr;
+}
+// "enviar a lista de documentos": as respostas rápidas /lista, /lista_inss, /lista_siape e os bots com LISTA no nome
+function _vendasGatilho(nome, tipo) {
+  const n = String(nome || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/^\//, '').trim();
+  if (tipo === 'bot' ? !/(^|[^a-z])lista([^a-z]|$)/.test(n) : !/^lista([ _-]?(inss|siape))?$/.test(n)) return null;
+  return { etapa: 'documentos', lista: /siape/.test(n) ? 'siape' : /inss/.test(n) ? 'inss' : '' };
+}
+// convênio do lead em Vendas: etiqueta/nome/notas (igual à IA) → o que ela escolheu no cartão → a lista que foi enviada
+function _vendasConv(a, lead) {
+  let r = null; try { r = _iaConvenio(lead, []); } catch (_) {}
+  if (r && r.convenio) return { conv: r.convenio, fonte: r.fonte || 'etiqueta' };
+  if (a && (a.conv === 'INSS' || a.conv === 'SIAPE')) return { conv: a.conv, fonte: 'escolha' };
+  if (a && (a.lista === 'inss' || a.lista === 'siape')) return { conv: a.lista.toUpperCase(), fonte: 'lista enviada' };
+  return { conv: '', fonte: '' };
+}
+// O lead entra numa etapa de Vendas: guarda de onde veio e muda a etapa. NÃO envia nada e NÃO roda automação de etapa.
+async function _vendasEntra(owner, phone, chave, info) {
+  if (!_vendasDona(owner) || !supabase) return { moveu: false, motivo: 'conta' };
+  const m = _vendasPronto[owner] ? await _vendasMapa(owner) : await _vendasGarante(owner);
+  const alvo = m.porChave[chave];
+  if (!alvo) return { moveu: false, motivo: 'sem etapa' };
+  const { data: cs, error: e1 } = await supabase.from('contacts').select('phone, stage_id').in('phone', phoneVariants(phone)).eq('owner', owner).limit(1);
+  if (e1) throw new Error(e1.message);
+  const c = (cs || [])[0];
+  if (!c) return { moveu: false, motivo: 'sem lead' };
+  const onde = m.porId[c.stage_id] || '';
+  // já está em Documentos ou adiante (aceite, saldo, margem, pagamento): mandar a lista de novo não puxa o lead para trás
+  const fica = chave === 'documentos' && (onde === 'documentos' || VENDAS_ADIANTE.includes(onde));
+  if (!fica) {
+    const { error } = await supabase.from('contacts').update({ stage_id: alvo }).eq('phone', c.phone).eq('owner', owner);
+    if (error) throw new Error(error.message);
+  }
+  await _vendasMuda(owner, v => {
+    const a = v.leads[c.phone] || {};
+    if (!onde) { a.de = c.stage_id || null; a.em = Date.now(); } // veio do disparo (ou de "sem etapa")
+    else if (!a.em) a.em = Date.now();
+    if (info && info.lista) { a.lista = info.lista; a.listaEm = Date.now(); a.via = String(info.via || '').slice(0, 60); }
+    v.leads[c.phone] = a;
+  });
+  // 🏷️ a lista (INSS ou SIAPE) foi enviada e o lead está em "Documentos": entra a etiqueta "digitar"
+  // (quem já passou de Documentos não ganha: lá o bot de orientações já tirou a etiqueta)
+  let etiqueta = '';
+  if (chave === 'documentos' && info && info.lista && (!fica || onde === 'documentos')) {
+    try { etiqueta = _vendasTagDigitar(owner); await addTagToContact(c.phone, owner, etiqueta); }
+    catch (e) { console.error('Vendas (etiqueta digitar):', e.message); etiqueta = ''; }
+  }
+  return { moveu: !fica, phone: c.phone, stage_id: fica ? c.stage_id : alvo, chave: fica ? onde : chave, etiqueta };
+}
+// a etiqueta "digitar" com a grafia que ELA já usa no catálogo (o bot de orientações tira a etiqueta pelo nome exato)
+function _vendasTagDigitar(owner) {
+  const lim = t => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
+  const nome = x => (x && typeof x === 'object') ? (x.name || x.nome || x.tag || '') : x;
+  let achada = '';
+  try { achada = _tagCatalog(owner).map(nome).find(t => lim(t) === 'digitar') || ''; } catch (_) {}
+  return achada ? String(achada) : 'digitar';
+}
+// 🔔 COBRANÇA: a lista foi enviada num dia anterior, a última mensagem da conversa é DELA (também de dia anterior — se
+// ela já cobrou hoje, chega) e o cliente não mandou nada desde a lista.
+function _vendasCobrarPelaConversa(a, msgs) {
+  if (!a || !a.listaEm || !Array.isArray(msgs) || !msgs.length) return false;
+  const hoje = _diaBrt(), t = m => new Date(m.timestamp).getTime(), ult = msgs[msgs.length - 1];
+  return _diaBrt(a.listaEm) < hoje && ult.direction === 'outbound' && _diaBrt(t(ult)) < hoje && !msgs.some(m => m.direction !== 'outbound' && t(m) > a.listaEm);
+}
+// a mesma regra para VÁRIOS leads de uma vez (os cartões): primeiro o que o contato já diz, depois uma consulta só
+async function _vendasCobrarVarios(owner, cs, v, idDocumentos) {
+  const hoje = _diaBrt(), sai = new Set();
+  const cand = (cs || []).filter(c => { const a = v.leads[c.phone]; return c.stage_id === idDocumentos && a && a.listaEm && _diaBrt(a.listaEm) < hoje && c.last_message_direction === 'outbound' && c.last_message_at && _diaBrt(new Date(c.last_message_at).getTime()) < hoje; });
+  if (!cand.length) return sai;
+  const dono = {}; cand.forEach(c => phoneVariants(c.phone).forEach(f => { dono[f] = c.phone; }));
+  const desde = new Date(Math.min(...cand.map(c => v.leads[c.phone].listaEm))).toISOString();
+  const { data, error } = await supabase.from('messages').select('phone, timestamp').eq('owner', owner).eq('direction', 'inbound').in('phone', Object.keys(dono)).gte('timestamp', desde).limit(3000);
+  if (error) return sai; // sem certeza, não marca ninguém
+  const respondeu = new Set();
+  for (const m of (data || [])) { const f = dono[m.phone]; if (f && new Date(m.timestamp).getTime() > v.leads[f].listaEm) respondeu.add(f); }
+  cand.forEach(c => { if (!respondeu.has(c.phone)) sai.add(c.phone); });
+  return sai;
+}
+// 🛡️ (v494) Ela (15/12): "na importação da planilha, nunca mover de volta para o disparo um lead que já está em Vendas
+// Portabilidade". Devolve os telefones (com e sem o 9) e a etapa de quem está em QUALQUER etapa de Vendas; a importação
+// (planilha do Google, arquivo e n8n) não toca nesses leads — nem etapa, nem nome. Não conseguiu ler → erro (a importação
+// para em vez de arriscar tirar alguém de Vendas).
+async function _vendasQuemEsta(owner) {
+  const fora = new Map();
+  if (!_vendasDona(owner) || !supabase) return fora;
+  const m = await _vendasMapa(owner);
+  const ids = Object.keys(m.porId);
+  if (!ids.length) return fora;
+  const { data, error } = await supabase.from('contacts').select('phone, stage_id').eq('owner', owner).in('stage_id', ids);
+  if (error) throw new Error('não consegui conferir quem está em Vendas: ' + error.message);
+  for (const c of (data || [])) for (const f of phoneVariants(c.phone)) fora.set(f, m.porId[c.stage_id]);
+  return fora;
+}
+// ela moveu o lead À MÃO para uma etapa de Vendas: também guarda de onde ele veio
+async function _vendasAnota(owner, itens, stageId) {
+  if (!_vendasDona(owner) || !stageId || !supabase) return;
+  const m = await _vendasMapa(owner);
+  if (!m.porId[stageId]) return;
+  const novos = (itens || []).filter(x => x && x.phone && !m.porId[x.antes]);
+  if (!novos.length) return;
+  await _vendasMuda(owner, v => { for (const x of novos) { const a = v.leads[x.phone] || {}; a.de = x.antes || null; a.em = Date.now(); v.leads[x.phone] = a; } });
+}
+// um bot de LISTA foi disparado para o lead (à mão, em massa ou por outro bot)
+const _vendasBotNome = new Map();
+async function _vendasBotIniciou(owner, botId, phone) {
+  if (!_vendasDona(owner) || !supabase) return;
+  let b = _vendasBotNome.get(String(botId));
+  if (!b || Date.now() - b.ts > 600000) {
+    const { data } = await supabase.from('bots').select('name').eq('id', botId).maybeSingle();
+    b = { nome: (data && data.name) || '', ts: Date.now() }; _vendasBotNome.set(String(botId), b);
+  }
+  const g = _vendasGatilho(b.nome, 'bot');
+  if (g) await _vendasEntra(owner, phone, g.etapa, { lista: g.lista, via: 'bot ' + b.nome });
+}
+// ✨ a sugestão da IA em "Documentos": só o próximo passo DESTA etapa
+async function _vendasIaTxt(owner, phone, lead, atalhos, bots, msgs) {
+  if (!_vendasDona(owner) || !lead || !lead.stage_id) return '';
+  const m = await _vendasMapa(owner);
+  if (m.porId[lead.stage_id] !== 'documentos') return '';
+  const v = await _vendasLe(owner);
+  const f = phoneVariants(phone).find(x => v.leads[x]);
+  const a = (f && v.leads[f]) || {};
+  const cv = _vendasConv(a, lead);
+  const item = (conv) => {
+    const at = conv === 'SIAPE' ? 'lista_siape' : 'lista_inss';
+    if ((atalhos || []).includes(at)) return 'devolva a lista dele: {"rapida":"/' + at + '"}';
+    const b = (bots || []).find(x => { const g = _vendasGatilho(x && x.nome, 'bot'); return g && g.lista === conv.toLowerCase(); });
+    if (b) return 'devolva a lista dele: {"bot":"' + b.nome + '"}';
+    if ((atalhos || []).includes('lista')) return 'avise que a lista de documentos do ' + conv + ' vai a seguir: {"rapida":"/lista"}';
+    return 'avise que vai enviar a lista de documentos do ' + conv;
+  };
+  const dia = a.listaEm ? new Date(a.listaEm - 3 * 3600000).toISOString().slice(5, 10).split('-').reverse().join('/') : '';
+  const cobrar = _vendasCobrarPelaConversa(a, msgs);
+  return '\n\n### ETAPA DE VENDAS DESTE LEAD: DOCUMENTOS (pipeline "' + VENDAS_NOME + '")\n'
+    + 'Convênio: ' + (cv.conv ? cv.conv + ' (' + (cv.fonte === 'escolha' ? 'escolhido por ela' : cv.fonte) + ')' : 'ainda não definido') + '\n'
+    + 'Lista de documentos: ' + (a.listaEm ? 'JÁ ENVIADA em ' + dia + (a.via ? ' (' + a.via + ')' : '') : 'sem registro de envio — confira na conversa se ela já foi') + '\n'
+    + 'Nesta etapa, sugira SÓ o próximo passo dela:\n'
+    + (a.listaEm ? '- a lista já foi enviada: NÃO envie a lista de novo\n'
+      : cv.conv ? '- se a lista ainda não aparece na conversa, ' + item(cv.conv) + '\n'
+      : '- o convênio não está definido: pergunte se ele é aposentado/pensionista do INSS ou servidor federal (SIAPE), para enviar a lista certa\n')
+    + '- com a lista enviada: acompanhe os documentos — confirme o que ele já mandou (veja a conversa) e peça só o que ainda falta; se ele tem dúvida sobre um documento, tire a dúvida\n'
+    + '- se ele perguntou outra coisa, responda à pergunta e volte para os documentos\n'
+    + '- não puxe por conta própria os passos das etapas seguintes (aceite, orientações, saldo) nem refaça a simulação: ainda não é a hora'
+    + (cobrar ? '\n⏰ HOJE É DIA DE COBRANÇA: a lista foi enviada em ' + dia + ' e ele não mandou nada desde então. Não há fala nova dele para responder: sugira UMA mensagem curta de cobrança dos documentos, do jeito que ela costuma retomar uma conversa parada. Não reenvie a lista.' : '');
+}
+// a tela pede: quais são as etapas de Vendas e o que mostrar em cada lead que está nelas
+app.get('/vendas', async (req, res) => {
+  if (!supabase || !_vendasDona(req.owner)) return res.json({ ligado: false });
+  try {
+    const m = await _vendasGarante(req.owner);
+    const ids = Object.keys(m.porId);
+    if (!ids.length) return res.json({ ligado: false });
+    const { data: cs, error } = await supabase.from('contacts').select('phone, name, tags, notes, stage_id, last_message_at, last_message_direction').eq('owner', req.owner).in('stage_id', ids);
+    if (error) throw new Error(error.message);
+    const { data: nomes } = await supabase.from('pipeline_stages').select('id, name').eq('owner', req.owner);
+    const nomeDe = {}; (nomes || []).forEach(s => { nomeDe[s.id] = s.name; });
+    const v = await _vendasLe(req.owner);
+    const leads = {}, agora = Date.now();
+    let cobrar = new Set();
+    try { cobrar = await _vendasCobrarVarios(req.owner, cs, v, m.porChave.documentos); } catch (_) {}
+    for (const c of (cs || [])) {
+      const a = v.leads[c.phone] || {}, cv = _vendasConv(a, c);
+      leads[c.phone] = { etapa: m.porId[c.stage_id], cobrar: cobrar.has(c.phone), conv: cv.conv, fonte: cv.fonte, lista: a.lista || '', listaEm: a.listaEm || 0, via: a.via || '', de: a.de || null, deNome: a.de ? (nomeDe[a.de] || '') : '', em: a.em || 0 };
+    }
+    // faxina: quem saiu de Vendas há mais de um dia sai do registro
+    const velhos = Object.keys(v.leads).filter(f => !leads[f] && agora - ((v.leads[f] || {}).em || 0) > 86400000);
+    if (velhos.length) _vendasMuda(req.owner, x => { velhos.forEach(f => { delete x.leads[f]; }); }).catch(() => {});
+    res.json({ ligado: true, nome: VENDAS_NOME, etapas: m.porChave, leads });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// a tela avisa: ela ENVIOU uma resposta rápida de lista para este lead
+app.post('/vendas/entrou', async (req, res) => {
+  if (!supabase || !_vendasDona(req.owner)) return res.json({ ok: true, moveu: false });
+  const phone = String((req.body && req.body.phone) || '').replace(/\D/g, '');
+  const nome = String((req.body && req.body.atalho) || '').replace(/^\//, '').trim().toLowerCase();
+  const g = _vendasGatilho(nome, 'rapida');
+  if (!phone || !g) return res.json({ ok: true, moveu: false });
+  try { res.json({ ok: true, ...(await _vendasEntra(req.owner, phone, g.etapa, { lista: g.lista, via: '/' + nome })) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+// ela escolheu no cartão o convênio de um lead que estava "sem convênio"
+app.put('/vendas/convenio', async (req, res) => {
+  if (!supabase || !_vendasDona(req.owner)) return res.status(403).json({ error: 'Só na conta principal' });
+  const conv = String((req.body && req.body.conv) || '').toUpperCase();
+  if (conv !== 'INSS' && conv !== 'SIAPE' && conv !== '') return res.status(400).json({ error: 'Convênio inválido' });
+  try {
+    const { data: cs } = await supabase.from('contacts').select('phone').in('phone', phoneVariants(String((req.body && req.body.phone) || '').replace(/\D/g, ''))).eq('owner', req.owner).limit(1);
+    const c = (cs || [])[0];
+    if (!c) return res.status(404).json({ error: 'Lead não encontrado' });
+    await _vendasMuda(req.owner, v => { const a = v.leads[c.phone] || {}; if (conv) a.conv = conv; else delete a.conv; if (!a.em) a.em = Date.now(); v.leads[c.phone] = a; });
+    res.json({ ok: true, conv });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // Listar estágios
 app.get("/pipeline/stages", async (req, res) => {
   if (!supabase) return res.json([]);
+  // 🧭 (v493) na conta principal as 6 etapas de Vendas existem sempre (criadas uma vez) e vêm marcadas: pipeline "vendas"
+  if (_vendasDona(req.owner) && !_vendasPronto[req.owner]) { try { await _vendasGarante(req.owner); } catch (e) { console.error('Vendas (criar etapas):', e.message); } }
   const { data, error } = await supabase
     .from("pipeline_stages").select("*").eq("owner", req.owner || ' ').order("position", { ascending: true });
   if (error) return res.status(500).json({ error: error.message });
+  if (_vendasDona(req.owner)) {
+    const m = _vendasDeLinhas(req.owner, data);
+    return res.json((data || []).map(s => m.porId[s.id] ? { ...s, pipeline: 'vendas', pipeline_nome: VENDAS_NOME, chave: m.porId[s.id] } : s));
+  }
   res.json(data || []);
 });
 
@@ -8101,6 +8400,7 @@ app.put("/contacts/:phone/stage", async (req, res) => {
   const { error } = await supabase
     .from("contacts").update({ stage_id: stage_id || null }).eq("phone", req.params.phone).eq("owner", req.owner || ' ');
   if (error) return res.status(500).json({ error: error.message });
+  if (stage_id && old?.stage_id !== stage_id) _vendasAnota(req.owner, [{ phone: req.params.phone, antes: old?.stage_id || null }], stage_id).catch(() => {}); // 🧭 (v493)
   // Dispara bots com gatilho de etapa — só quando a etapa realmente mudou
   if (stage_id && old?.stage_id !== stage_id) await fireStageBots(req.params.phone, stage_id, req.owner);
   res.json({ success: true });
@@ -8118,6 +8418,7 @@ app.put("/contacts/bulk-stage", async (req, res) => {
     .update({ stage_id: stage_id || null })
     .in("phone", phones).eq("owner", req.owner || ' ');
   if (error) return res.status(500).json({ error: error.message });
+  if (stage_id) _vendasAnota(req.owner, phones.filter(ph => prevMap[ph] !== stage_id).map(ph => ({ phone: ph, antes: prevMap[ph] || null })), stage_id).catch(() => {}); // 🧭 (v493)
   // Dispara bots com gatilho "entrou na etapa" para cada lead que realmente mudou
   if (stage_id) { for (const ph of phones) { if (prevMap[ph] !== stage_id) { try { await fireStageBots(ph, stage_id, req.owner); } catch(e) { console.error('fireStageBots (bulk):', e.message); } } } }
   res.json({ success: true });
@@ -10947,6 +11248,7 @@ async function _startBotInterno(botId, phone, accountId, owner, seedAccount, emS
     created_at:new Date().toISOString(), updated_at:new Date().toISOString()
   }).select().single();
   if (error) { console.error('Bot run insert:', error.message); return null; }
+  _vendasBotIniciou(ownerEmail, botId, phone).catch(e => console.error('Vendas (bot de lista):', e.message)); // 🧭 (v493) bot de LISTA → lead em "Documentos"
   // 🔒 Marca que o número veio da CONVERSA: nem o rodízio pode trocar
   if (seedAccount && contaTravada) { run._travaConta = true; _runsTravados.set(String(run.id), String(contaTravada)); }
   // Disparo manual do chat: devolve já (a tela mostra "bot ativo" na hora) e o
@@ -12764,10 +13066,13 @@ async function _iaSugere(owner, phone, forcar, opts) {
         + ' — nunca responder como se o arquivo não tivesse vindo (ex.: "aguardo seu retorno" depois que ele já enviou).' : '') : '';
   const corrTxt = correcoes.map(e => 'Lead: ' + [].concat(e.lead || []).join(' | ').slice(0, 200) + '\nA IA sugeriu (ERRADO): ' + [].concat(e.sugerido || []).join(' | ').slice(0, 300) + '\nEla mandou (CERTO): ' + [].concat(e.resposta || []).join(' | ').slice(0, 300) + (e.motivo ? '\nPor quê (ela explicou): ' + String(e.motivo).slice(0, 300) : '')).join('\n---\n');
   const exEstiloTxt = exEstilo.map((e, i) => '--- Estilo ' + (i + 1) + ' ---\n' + [].concat(e.lead || []).map(x => 'Lead: ' + _iaMascaraExemplo(x)).join('\n') + '\n' + [].concat(e.resposta || []).map(x => 'Eu: ' + _iaMascaraExemplo(x)).join('\n')).join('\n');
+  let vendasTxt = ''; // 🧭 (v493) lead na etapa "Documentos" de Vendas: a sugestão é o próximo passo DESSA etapa
+  if (!treino) try { vendasTxt = await _vendasIaTxt(owner, phone, lead, _SO_TEXTO ? [] : rapidasCom.map(r => r.atalho), _SO_TEXTO ? [] : botsCom, todas); } catch (_) {}
   const usr = catTxt + (exTxt ? '### COMO ELA RESPONDEU A OUTROS CLIENTES EM SITUAÇÃO PARECIDA (são OUTRAS pessoas, em outros dias: copie o JEITO de escrever e o PASSO da operação — nunca a situação, prazo, previsão, banco ou problema de lá; [DATA]/[VALOR]/[DIA] eram dados daquele cliente. Se o exemplo está em OUTRA etapa da operação que este cliente, ignore-o.)\n(linhas "Eu: ⏳ depois: …" são passos que ela manda HORAS depois, não na resposta de agora)\n(cada exemplo traz o que veio ANTES: use-o só se esse contexto bate com a conversa atual — "ok"/"sim" do lead pede resposta diferente conforme o que eu tinha dito antes)\n' + exTxt + '\n\n' : '### EXEMPLOS PARECIDOS COM A FALA DO LEAD\n(nenhum: a memória não tem caso parecido — responda ao assunto do lead com o estilo dela e o manual; não copie assunto de outros exemplos)\n\n')
     + (exEstiloTxt ? '### EXEMPLOS SÓ DE ESTILO (assunto DIFERENTE do atual — copie o jeito de escrever, nunca o conteúdo)\n' + exEstiloTxt + '\n\n' : '')
     + (corrTxt ? '### CORREÇÕES DELA (aprenda com o erro: não repita o que ela trocou)\n' + corrTxt + '\n\n' : '')
     + '### LEAD\nNome: ' + (nome || '(sem nome)') + '\nConvênio: ' + (formInfo.convenio || '(não identificado)') + '\nEtapa no pipeline: ' + (etapa || '(sem etapa)') + '\nEtiquetas: ' + ((lead && Array.isArray(lead.tags) && lead.tags.length) ? lead.tags.join(', ') : '(nenhuma)') + '\nNotas: ' + String((lead && lead.notes) || '(nenhuma)').slice(0, 1500)
+    + vendasTxt
     + tempoTxt
     + (resumoAntigo ? '\n\n### RESUMO DA PARTE ANTIGA DA CONVERSA (' + antigas.length + ' mensagens, de ' + _iaDataHora(antigas[0].timestamp) + ' a ' + _iaDataHora(antigas[antigas.length - 1].timestamp) + ')\n' + resumoAntigo : '')
     + '\n\n### ' + (resumoAntigo ? 'ÚLTIMAS ' + msgs.length + ' MENSAGENS, por inteiro' : 'CONVERSA INTEIRA, do começo') + ' (mais antigas primeiro; [dd/mm hh:mm] é quando cada mensagem foi enviada)\n' + _iaConversaComDatas(msgs, msgs.length)
@@ -12879,7 +13184,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
     momentos: itensSemRep.filter(it => it.tipo !== 'texto').map(it => ({ tipo: it.tipo, nome: it.tipo === 'rapida' ? '/' + it.atalho : it.nome, momento: it.tipo === 'rapida' ? _momento(String(quando.rapidas[it.atalho] || '').trim(), usos.rapidas[it.atalho]) : _momento(String(quando.bots[it.id] || '').trim(), usos.bots[it.id]) })),
     convenio: formInfo.convenio || '', convenio_fonte: formInfo.fonte || '', fichas_usadas: formInfo.fichas || 0,
     exemplos_de_outro_convenio: mem.exemplos.length - _exConv.length, // (v465) deixados de fora por serem do outro convênio (INSS × SIAPE)
-    fase: { etapa: etapa || '', dias_uteis_desde_minha: _ultMinha ? _iaDiasUteis(_ultMinha.timestamp) : null, dias_uteis_desde_inicio: _pri ? _iaDiasUteis(_pri.timestamp) : null, resumo_antigo: !!resumoAntigo, mensagens_lidas: msgs.length + antigas.length },
+    fase: { etapa: etapa || '', vendas: vendasTxt ? 'documentos' : '', cobranca: /HOJE É DIA DE COBRANÇA/.test(vendasTxt), dias_uteis_desde_minha: _ultMinha ? _iaDiasUteis(_ultMinha.timestamp) : null, dias_uteis_desde_inicio: _pri ? _iaDiasUteis(_pri.timestamp) : null, resumo_antigo: !!resumoAntigo, mensagens_lidas: msgs.length + antigas.length },
     modelo: model, tempo_ms: Date.now() - _t0,
   };
   console.log('IA sugestão em ' + ((Date.now() - _t0) / 1000).toFixed(1) + ' s (' + model + ', ' + (usr.length / 4 | 0) + ' tokens aprox.)');
@@ -17535,4 +17840,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
