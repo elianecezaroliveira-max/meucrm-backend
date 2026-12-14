@@ -711,7 +711,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 491;
+const SERVER_VER = 492;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -12083,6 +12083,14 @@ function _iaMotivoCotaDia() {
   const ate = Math.min.apply(null, g.map(x => new Date(x.ate).getTime()));
   return 'cota grátis do Gemini acabou por hoje (20 pedidos por dia por modelo) — volta às ' + _iaHoraLocal(ate) + '. Para não acabar mais, ative o faturamento do projeto no Google AI Studio (custa centavos por dia).';
 }
+// 🧩 (v492) EMOJI CORTADO AO MEIO. Ela (14/12): "Porque a sugestão de IA parou? Ainda tem crédito". Todo pedido voltava
+// "Invalid body: failed to parse JSON value" do 1º provedor (OpenAI). Motivo: o pedido leva trechos CORTADOS da memória
+// (o que ela disse antes de usar uma rápida, cortado em 70 letras; a fala do lead, em 90…) e em dois exemplos de 04/12 o
+// corte caía NO MEIO de um emoji. Um emoji são duas "metades" (par substituto); metade sozinha é texto inválido, e o
+// OpenAI recusa o pedido inteiro (Gemini e Groq aceitavam — por isso só parou quando o OpenAI virou o primeiro da fila).
+// Agora: (1) todo texto que vai para a IA passa por aqui e perde as metades soltas; (2) pedido recusado por um provedor
+// (400/422) não encerra mais a sugestão: tenta o próximo provedor.
+const _iaBemFormado = (t) => String(t == null ? '' : t).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
 // estimativa de tokens (português ≈ 3,2 caracteres por token) e pré-encurtamento para o limite do Groq
 const _iaTokensEstim = (t) => Math.ceil(String(t || '').length / 3.2);
 const IA_GROQ_TPM = Math.max(2000, Number(process.env.IA_GROQ_TPM) || 8000);
@@ -12122,7 +12130,7 @@ async function _iaChamaGroq(sys, usr, owner, _nivel) {
   const pedeUma = (prov, model, signal) => {
     let u = usr;
     if (prov.nome === 'groq') { const enc = _iaEncurtaParaGroq(sys, u); if (enc.nivel) { u = enc.usr; console.log('IA groq (' + model + '): pedido encurtado antes de ir (nível ' + enc.nivel + ', ~' + (_iaTokensEstim(sys) + _iaTokensEstim(u)) + ' tokens; limite ' + IA_GROQ_TPM + '/min)'); } }
-    const body = { model, messages: [{ role: 'system', content: sys }, { role: 'user', content: u }], temperature: 0.4, max_tokens: 3000 }; // (3000: o Gemini "pensa" antes de responder e o JSON vinha cortado no meio do "porque")
+    const body = { model, messages: [{ role: 'system', content: _iaBemFormado(sys) }, { role: 'user', content: _iaBemFormado(u) }], temperature: 0.4, max_tokens: 3000 }; // (3000: o Gemini "pensa" antes de responder e o JSON vinha cortado no meio do "porque")
     if (/gpt-oss|gemini/i.test(model)) body.reasoning_effort = 'low'; // Gemini "pensa" demais: estourava 25 s e vinha cortado
     return axios.post(prov.url, body, { headers: { Authorization: 'Bearer ' + prov.key, 'Content-Type': 'application/json' }, timeout: prov.nome === 'gemini' ? 55000 : 25000, signal });
   };
@@ -12154,6 +12162,7 @@ async function _iaChamaGroq(sys, usr, owner, _nivel) {
     // para o limite desse modelo (413) → tenta o próximo; outro erro (chave inválida) → para
     if (st === 404 || st === 400 && /model/i.test(em) || st === 503 || st === 429 || _iaErroGrande(e) || e.code === 'ECONNABORTED' || /timeout/i.test(em)) { const c = _iaCota429(e); if (!(c && c.porDia) && st !== 404) transitorio = true; if (st === 503 || e.code === 'ECONNABORTED' || /timeout/i.test(em)) _iaMarcaLento(prov.nome, model, st === 503 ? '503 alta demanda' : 'estourou o prazo'); return 'proximo'; } // (demorou demais: tenta o próximo)
     if (st === 401 || st === 403) { console.error('IA ' + prov.nome + ': chave recusada — ' + em.slice(0, 120)); return 'provedor'; } // chave inválida: pula para o próximo provedor
+    if (st === 400 || st === 422) { console.error('IA ' + prov.nome + ': recusou o pedido (' + st + ') — tento o próximo provedor'); return 'provedor'; } // (v492) o que um recusa, outro pode aceitar
     throw e;
   };
   for (const prov0 of provs) {
@@ -12680,8 +12689,8 @@ async function _iaSugere(owner, phone, forcar, opts) {
     for (const r of [].concat(e.resposta || [])) {
       const mb = /^\[bot: (.+)\]$/.exec(String(r)), mr = /^\[rapida: \/(.+)\]$/.exec(String(r));
       // (v477) "Sim" sozinho não diz o momento: junto vai o que EU tinha dito antes
-      const _antes = String([].concat(e.contexto || []).filter(x => /^Eu: /.test(String(x))).slice(-1)[0] || '').replace(/^Eu: /, '').replace(/\s+/g, ' ').trim().slice(0, 70);
-      const falas = [].concat(e.lead || []).map(x => String(x).slice(0, 90)).filter(Boolean).map(f => '"' + f + '"' + (_antes ? ' (depois de eu dizer: "' + _antes + '")' : ''));
+      const _antes = _iaBemFormado(String([].concat(e.contexto || []).filter(x => /^Eu: /.test(String(x))).slice(-1)[0] || '').replace(/^Eu: /, '').replace(/\s+/g, ' ').trim().slice(0, 70)); // (v492) sem meio emoji no fim do corte
+      const falas = [].concat(e.lead || []).map(x => _iaBemFormado(String(x).slice(0, 90))).filter(Boolean).map(f => '"' + f + '"' + (_antes ? ' (depois de eu dizer: "' + _antes + '")' : ''));
       if (mb) { const b = bots.find(x => x.nome.toLowerCase() === mb[1].trim().toLowerCase()); if (b) (usos.bots[b.id] = usos.bots[b.id] || []).push(...falas); }
       if (mr) (usos.rapidas[mr[1].trim().toLowerCase()] = usos.rapidas[mr[1].trim().toLowerCase()] || []).push(...falas);
     }
