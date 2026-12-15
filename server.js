@@ -44,6 +44,21 @@ app.use((req, res, next) => {
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
+// 🔐 (v496) RLS LIGADO NAS TABELAS. Ela (14/12): "o Supabase avisa que todas as tabelas do projeto meucrm estão com RLS
+// desligado, e quem tiver a chave pública lê os dados dos clientes. Ligue o RLS em todas as tabelas sem quebrar o FILAZ".
+// Com o RLS ligado (e sem regra de acesso), só a chave SECRETA lê e grava as tabelas — é a que o servidor usa. A tela e o
+// Assistente usam a chave pública só para o login. Se um dia a variável SUPABASE_KEY do Railway for a pública, o FILAZ
+// abriria tudo vazio sem dizer por quê: o servidor diz no log e em /versao (chave_banco).
+function _tipoChaveBanco(k) {
+  const s = String(k || '').trim();
+  if (!s) return 'sem chave';
+  if (/^sb_secret_/.test(s)) return 'secreta';
+  if (/^sb_publishable_/.test(s)) return 'publica';
+  try { const pl = JSON.parse(Buffer.from(s.split('.')[1] || '', 'base64').toString('utf8')); if (pl && pl.role === 'service_role') return 'secreta'; if (pl && (pl.role === 'anon' || pl.role === 'authenticated')) return 'publica'; } catch (_) {}
+  return 'desconhecida';
+}
+const CHAVE_BANCO = _tipoChaveBanco(SUPABASE_KEY);
+if (CHAVE_BANCO === 'publica') console.error('🚨🚨 SUPABASE_KEY é a chave PÚBLICA. Com o RLS ligado ela não lê nem grava as tabelas: troque no Railway pela chave SECRETA (sb_secret_…), senão o FILAZ abre vazio.');
 const APP_ID = process.env.APP_ID;
 const APP_SECRET = process.env.APP_SECRET;
 const PORT = process.env.PORT || 3000;
@@ -711,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 495;
+const SERVER_VER = 496;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -771,6 +786,7 @@ app.get('/acorda', (req, res) => {
 });
 
 app.get('/versao', async (req, res) => {
+  res.set('X-Chave-Banco', CHAVE_BANCO); // 🔐 (v496)
   let presCount = 0, presKeys = [];
   try { presKeys = Object.keys(_waPresence || {}); presCount = presKeys.length; } catch (_) {}
   // 🗄️ Quantas cópias de 6 meses já existem no cofre (diagnóstico do arquivamento)
@@ -1651,6 +1667,7 @@ app.post("/webhook", async (req, res) => {
         }
         // ⚡ (v455) a sugestão da IA começa a ser pensada JÁ (fica pronta para quando ela abrir a conversa)
         if (!msgErr && !_botCuidou && type !== 'reaction') _iaPreAquece(ownerEmail, from);
+        if (!msgErr && type !== 'reaction') _vendasVoltou(ownerEmail, from).catch(e => console.error('Vendas (voltou):', e.message)); // 🧭 (v496) saiu de "Sem resposta"
         // IA: regra de "contato errado" primeiro; se não tratou, tenta o FAQ
         if (['text','button','interactive'].includes(type) && content) {
           try {
@@ -3558,6 +3575,8 @@ app.post("/send", async (req, res) => {
   // o texto NUNCA é editado (ela pediu): acima do limite do WhatsApp, recusa com o motivo
   if (typeof message === 'string' && message.length > 4096) return res.status(400).json({ error: 'Mensagem com ' + message.length + ' caracteres — o WhatsApp aceita até 4.096. Divida em duas mensagens.' });
   to = await resolveExistingPhone(to, req.owner); // unifica com/sem nono dígito
+  // 🧭 (v496) enviou de verdade: a frase dela pode mover o lead no pipeline de Vendas (só na conta principal)
+  if (_vendasDona(req.owner)) { const _vt = to, _vm = message; res.on('finish', () => { if (res.statusCode < 300) _vendasTexto(req.owner, _vt, _vm).catch(e => console.error('Vendas (mensagem):', e.message)); }); }
   if (await _isSelfSend(to, account_id)) return res.status(400).json({ error: 'Bloqueado: o destino é o PRÓPRIO número desta conta — envio para si mesmo não é permitido.' });
   if (await _estaBloqueado(to, req.owner)) return res.status(409).json({ error: 'Você bloqueou este contato. Desbloqueie para enviar mensagem.', bloqueado: true });
   stopBotRunsForPhone(to, req.owner); // você assumiu a conversa — bot deste lead para
@@ -7905,10 +7924,60 @@ function _vendasMuda(owner, fn) { // ler-mudar-gravar, uma mudança por vez
   return pr;
 }
 // "enviar a lista de documentos": as respostas rápidas /lista, /lista_inss, /lista_siape e os bots com LISTA no nome
+// 🧭 (v496) Ela (14/12): "Quero que o FILAZ mova o lead sozinho entre as etapas do pipeline Vendas Portabilidade". Só o
+// que ELA faz move o lead (resposta rápida, bot que ela dispara, mensagem que ela escreve) e só PARA A FRENTE — a única
+// volta é a saída de "Sem resposta". Nada é enviado ao cliente. Ajuste dela: "'banco credor' sozinho não move para
+// Aguardando margem, porque também uso essa frase quando o cliente ainda aguarda o saldo".
+const VENDAS_ORDEM = { simulacao: 0, documentos: 1, aceite: 2, aguardando_saldo: 3, saldo_chegou: 4, aguardando_margem: 5, pagamento: 6, finalizado: 7 };
+const _vendasNorm = t => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 function _vendasGatilho(nome, tipo) {
-  const n = String(nome || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/^\//, '').trim();
-  if (tipo === 'bot' ? !/(^|[^a-z])lista([^a-z]|$)/.test(n) : !/^lista([ _-]?(inss|siape))?$/.test(n)) return null;
-  return { etapa: 'documentos', lista: /siape/.test(n) ? 'siape' : /inss/.test(n) ? 'inss' : '' };
+  const n = _vendasNorm(nome).replace(/^\//, '');
+  if (tipo === 'bot') {
+    if (/(^|[^a-z])lista([^a-z]|$)/.test(n)) return { etapa: 'documentos', lista: /siape/.test(n) ? 'siape' : /inss/.test(n) ? 'inss' : '' };
+    if (/^segue simulacao$/.test(n)) return { etapa: 'simulacao' };
+    if (/^orientacoes$/.test(n)) return { etapa: 'aguardando_saldo' };
+    if (/^incomodo$/.test(n)) return { etapa: 'finalizado', soDentro: true }; // desistiu: só quem já está em Vendas
+    return null;
+  }
+  if (/^lista([ _-]?(inss|siape))?$/.test(n)) return { etapa: 'documentos', lista: /siape/.test(n) ? 'siape' : /inss/.test(n) ? 'inss' : '' };
+  if (/^simulacao$/.test(n)) return { etapa: 'simulacao' };
+  if (/^(podemos|maior)$/.test(n)) return { etapa: 'saldo_chegou' };
+  if (/^disposicao$/.test(n)) return { etapa: 'finalizado', soDentro: true };
+  return null;
+}
+// o que ELA escreveu na conversa diz a etapa? (do fim da operação para o começo: a frase mais adiantada vale)
+function _vendasDoTexto(txt) {
+  const t = _vendasNorm(txt);
+  if (!t) return null;
+  if (/valor em conta|correspondente entre em contato/.test(t)) return 'finalizado';
+  if (/pode realizar a anuencia/.test(t)) return 'pagamento';
+  if (/vou liberar em sistema|portabilidades foram realizadas/.test(t)) return 'aguardando_margem';
+  if (/recebemos o saldo|podemos seguir com a portabilidade/.test(t)) return 'saldo_chegou';
+  if ((/\baceite\b/.test(t) && /https?:\/\//.test(t)) || /segue (o )?aceite/.test(t)) return 'aceite';
+  if (/segue (a )?simulacao/.test(t)) return 'simulacao';
+  return null;
+}
+// ela ENVIOU uma mensagem pelo FILAZ (/send): se a frase diz a etapa, o lead anda
+async function _vendasTexto(owner, phone, txt) {
+  if (!_vendasDona(owner) || !supabase) return null;
+  const ch = _vendasDoTexto(txt);
+  if (!ch) return null;
+  const bk = ch === 'aceite' ? _vendasBancoDoLink(txt) : null;
+  return _vendasEntra(owner, phone, ch, { via: 'mensagem', banco: bk && bk.banco, dominio: bk && bk.dominio });
+}
+// 🏦 (v496) Ela (14/12): "Na sugestão da IA, inclua a etapa do pipeline do lead e, a partir do aceite, o banco tirado do
+// link do aceite que eu enviei. Antes do aceite, use só a etapa." O link do Gerador de aceite diz o banco pelo endereço.
+// Endereço que não diz o banco com certeza (plataforma de assinatura/biometria) fica sem banco — nunca se chuta.
+const _VENDAS_BANCOS_LINK = [
+  [/(^|\.)prb\.b\.br$|parana/, 'Paraná Banco'], [/safra/, 'Safra'], [/facta/, 'Facta'], [/bancopan|(^|\.)pan\.com/, 'PAN'], [/digio/, 'Digio'],
+  [/daycoval|(^|\.)dcy\.app$/, 'Daycoval'], [/(^|\.)c6bank|(^|\.)c6\./, 'C6'], [/bmg/, 'BMG'], [/bancointer|(^|\.)inter\.co/, 'Inter'], [/mercantil/, 'Mercantil'], [/agibank/, 'Agibank'],
+];
+function _vendasBancoDoLink(txt) {
+  const m = /https?:\/\/([a-z0-9.-]+)/i.exec(String(txt || ''));
+  if (!m) return null;
+  const dominio = m[1].toLowerCase();
+  const achou = _VENDAS_BANCOS_LINK.find(x => x[0].test(dominio));
+  return { dominio, banco: achou ? achou[1] : '' };
 }
 // convênio do lead em Vendas: etiqueta/nome/notas (igual à IA) → o que ela escolheu no cartão → a lista que foi enviada
 function _vendasConv(a, lead) {
@@ -7929,8 +7998,11 @@ async function _vendasEntra(owner, phone, chave, info) {
   const c = (cs || [])[0];
   if (!c) return { moveu: false, motivo: 'sem lead' };
   const onde = m.porId[c.stage_id] || '';
-  // já está em Documentos ou adiante (aceite, saldo, margem, pagamento): mandar a lista de novo não puxa o lead para trás
-  const fica = chave === 'documentos' && (onde === 'documentos' || VENDAS_ADIANTE.includes(onde));
+  // 🧭 (v496) desistência (/disposição, INCOMÔDO) só conta para quem já está em Vendas
+  if (info && info.soDentro && (!onde || onde === 'finalizado')) return { moveu: false, motivo: 'fora de Vendas', phone: c.phone, stage_id: c.stage_id, chave: onde };
+  // só para a FRENTE: já está nesta etapa ou adiante → fica (ex.: o 2º aceite do Paraná, depois do saldo, não volta o
+  // lead para "Aceite enviado"; mandar a lista de novo não puxa para Documentos). De "Sem resposta" pode ir para qualquer uma.
+  const fica = !!onde && onde !== 'sem_resposta' && VENDAS_ORDEM[onde] != null && VENDAS_ORDEM[chave] != null && VENDAS_ORDEM[onde] >= VENDAS_ORDEM[chave];
   if (!fica) {
     const { error } = await supabase.from('contacts').update({ stage_id: alvo }).eq('phone', c.phone).eq('owner', owner);
     if (error) throw new Error(error.message);
@@ -7940,6 +8012,8 @@ async function _vendasEntra(owner, phone, chave, info) {
     if (!onde) { a.de = c.stage_id || null; a.em = Date.now(); } // veio do disparo (ou de "sem etapa")
     else if (!a.em) a.em = Date.now();
     if (info && info.lista) { a.lista = info.lista; a.listaEm = Date.now(); a.via = String(info.via || '').slice(0, 60); }
+    if (!fica) { a.etapa = chave; a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; } // 🧭 (v496) quando entrou NESTA etapa
+    if (info && info.dominio && !a.bancoDominio) { a.bancoDominio = String(info.dominio).slice(0, 80); a.banco = info.banco || ''; a.aceiteEm = Date.now(); } // 🏦 (v496) o 1º aceite diz o banco
     v.leads[c.phone] = a;
   });
   // 🏷️ a lista (INSS ou SIAPE) foi enviada e o lead está em "Documentos": entra a etiqueta "digitar"
@@ -8014,14 +8088,83 @@ async function _vendasBotIniciou(owner, botId, phone) {
     b = { nome: (data && data.name) || '', ts: Date.now() }; _vendasBotNome.set(String(botId), b);
   }
   const g = _vendasGatilho(b.nome, 'bot');
-  if (g) await _vendasEntra(owner, phone, g.etapa, { lista: g.lista, via: 'bot ' + b.nome });
+  if (g) await _vendasEntra(owner, phone, g.etapa, { lista: g.lista, via: 'bot ' + b.nome, soDentro: g.soDentro });
 }
+// ⏰ (v496) SEM RESPOSTA e PRAZO DO SALDO — uma vez por dia, a partir das 8h (Brasília). Regra que ela aprovou:
+//  • lead em Simulação enviada, Documentos ou Aceite enviado, com a ÚLTIMA mensagem da conversa sendo dela (ou de bot) e
+//    nada do cliente há VENDAS_SR_DIAS (7) dias → "Sem resposta" (guarda de qual etapa saiu; nada é enviado);
+//  • "Aguardando saldo" (e as seguintes) nunca vão para "Sem resposta";
+//  • em "Aguardando saldo" há 5 dias úteis ou mais → aviso na central (uma vez por lead), com "Abrir conversa".
+const VENDAS_SR_DIAS = Math.max(1, parseInt(process.env.VENDAS_SR_DIAS || '7', 10) || 7);
+const VENDAS_SALDO_DU = Math.max(1, parseInt(process.env.VENDAS_SALDO_DU || '5', 10) || 5);
+const _vendasDiaBrt = ms => new Date((ms || Date.now()) - 3 * 3600000).toISOString().slice(0, 10);
+async function _vendasVigia(forcar) {
+  const owner = _CONTA_IA;
+  if (!supabase || !_vendasDona(owner)) return { feito: false };
+  const agora = Date.now(), hoje = _vendasDiaBrt(agora), hora = new Date(agora - 3 * 3600000).getUTCHours();
+  const v0 = await _vendasLe(owner);
+  if (!forcar && (hora < 8 || v0.vigiaDia === hoje)) return { feito: false };
+  const m = await _vendasMapa(owner, true);
+  const idSR = m.porChave.sem_resposta, idSaldo = m.porChave.aguardando_saldo;
+  if (!idSR) return { feito: false };
+  const ativos = ['simulacao', 'documentos', 'aceite'].map(k => m.porChave[k]).filter(Boolean);
+  const corte = new Date(agora - VENDAS_SR_DIAS * 86400000).toISOString();
+  const { data: parados, error } = await supabase.from('contacts').select('phone, stage_id, last_message_at, last_message_direction').eq('owner', owner).in('stage_id', ativos).eq('last_message_direction', 'outbound').lt('last_message_at', corte);
+  if (error) throw new Error(error.message);
+  const movidos = [];
+  for (const c of (parados || [])) {
+    const { error: e2 } = await supabase.from('contacts').update({ stage_id: idSR }).eq('phone', c.phone).eq('owner', owner).eq('stage_id', c.stage_id);
+    if (!e2) movidos.push({ phone: c.phone, de: m.porId[c.stage_id] });
+  }
+  // prazo do saldo
+  const avisos = [];
+  if (idSaldo) {
+    const { data: saldo } = await supabase.from('contacts').select('phone, name').eq('owner', owner).eq('stage_id', idSaldo);
+    for (const c of (saldo || [])) {
+      const a = v0.leads[c.phone] || {}; const desde = a.etapa === 'aguardando_saldo' && a.etapaEm ? a.etapaEm : (a.etapaEm || a.em);
+      if (!desde || a.avisoSaldo === desde) continue;
+      const du = _iaDiasUteis(new Date(desde).toISOString());
+      if (du < VENDAS_SALDO_DU) continue;
+      avisos.push({ phone: c.phone, desde });
+      try { await addNotice(owner, '⏰ Saldo passou do prazo: ' + (String(c.name || '').trim() || c.phone) + ' está em "Aguardando saldo" há ' + du + ' dias úteis.', 'vendas-saldo:' + c.phone + ':' + desde, { tipo: 'vendas', alvo: 'conversa', fone: c.phone }); } catch (e) { console.error('Vendas (aviso do saldo):', e.message); }
+    }
+  }
+  await _vendasMuda(owner, v => {
+    v.vigiaDia = hoje;
+    for (const x of movidos) { const a = v.leads[x.phone] || {}; a.antesSR = x.de; a.etapa = 'sem_resposta'; a.etapaEm = agora; if (!a.em) a.em = agora; v.leads[x.phone] = a; }
+    for (const x of avisos) { const a = v.leads[x.phone] || {}; a.avisoSaldo = x.desde; v.leads[x.phone] = a; }
+  });
+  if (movidos.length) console.log('🧭 Vendas: ' + movidos.length + ' lead(s) em "Sem resposta" (' + VENDAS_SR_DIAS + ' dias sem o cliente responder)');
+  return { feito: true, movidos: movidos.length, avisos: avisos.length };
+}
+// o cliente respondeu: quem estava em "Sem resposta" volta para a etapa de onde saiu
+async function _vendasVoltou(owner, phone) {
+  if (!_vendasDona(owner) || !supabase) return null;
+  const v = await _vendasLe(owner);
+  const f = phoneVariants(phone).find(x => v.leads[x] && v.leads[x].etapa === 'sem_resposta');
+  if (!f) return null; // (só quem a memória diz estar em "Sem resposta": nenhuma consulta a mais por mensagem)
+  const m = await _vendasMapa(owner);
+  const a = v.leads[f];
+  const volta = m.porChave[a.antesSR] ? a.antesSR : 'simulacao';
+  const { data, error } = await supabase.from('contacts').update({ stage_id: m.porChave[volta] }).eq('phone', f).eq('owner', owner).eq('stage_id', m.porChave.sem_resposta).select('phone');
+  if (error) throw new Error(error.message);
+  await _vendasMuda(owner, x => { const b2 = x.leads[f] || {}; delete b2.antesSR; b2.etapa = volta; b2.etapaEm = Date.now(); x.leads[f] = b2; });
+  return (data || []).length ? volta : null;
+}
+setInterval(() => { _soMaestro(_vendasVigia)().catch(e => console.error('Vendas (vigia):', e.message)); }, Math.max(1000, Number(process.env.VENDAS_VIGIA_MS || 30 * 60000)));
 // ✨ a sugestão da IA em "Documentos": só o próximo passo DESTA etapa
 async function _vendasIaTxt(owner, phone, lead, atalhos, bots, msgs) {
   if (!_vendasDona(owner) || !lead || !lead.stage_id) return '';
   const m = await _vendasMapa(owner);
   const _ch = m.porId[lead.stage_id];
   if (!_ch) return '';
+  if (_ch === 'sem_resposta') { // 🧭 (v496) retomar a conversa parada
+    const v = await _vendasLe(owner); const f = phoneVariants(phone).find(x => v.leads[x]); const a = (f && v.leads[f]) || {};
+    const de = VENDAS_ETAPAS.find(x => x.chave === a.antesSR);
+    return '\n\n### ETAPA DE VENDAS DESTE LEAD: SEM RESPOSTA (pipeline "' + VENDAS_NOME + '")\n'
+      + 'O cliente parou de responder' + (de ? ' na etapa "' + de.nome + '"' : '') + '. Sugira UMA mensagem curta para retomar, sem reenviar lista, aceite nem simulação: '
+      + (a.antesSR === 'documentos' ? 'a cobrança dos dados para digitação.' : a.antesSR === 'aceite' ? 'perguntar se ele conseguiu fazer o aceite (a biometria).' : '"Analisou a proposta?".');
+  }
   if (_ch !== 'documentos') { // 📘 (v495) as outras etapas: a IA segue a parte do guia que trata dela
     const e = VENDAS_ETAPAS.find(x => x.chave === _ch);
     return '\n\n### ETAPA DE VENDAS DESTE LEAD: ' + String((e && e.nome) || _ch).toUpperCase() + ' (pipeline "' + VENDAS_NOME + '")\n'
@@ -8068,9 +8211,14 @@ app.get('/vendas', async (req, res) => {
     const leads = {}, agora = Date.now();
     let cobrar = new Set();
     try { cobrar = await _vendasCobrarVarios(req.owner, cs, v, m.porChave.documentos); } catch (_) {}
+    const _hojeV = _vendasDiaBrt();
     for (const c of (cs || [])) {
       const a = v.leads[c.phone] || {}, cv = _vendasConv(a, c);
-      leads[c.phone] = { etapa: m.porId[c.stage_id], cobrar: cobrar.has(c.phone), conv: cv.conv, fonte: cv.fonte, lista: a.lista || '', listaEm: a.listaEm || 0, via: a.via || '', de: a.de || null, deNome: a.de ? (nomeDe[a.de] || '') : '', em: a.em || 0 };
+      // 🧭 (v496) "Sem resposta": há quantos dias ele está parado; retomar hoje se a última mensagem é dela e não é de hoje
+      const _ch = m.porId[c.stage_id], _ult = c.last_message_at ? new Date(c.last_message_at).getTime() : 0;
+      const parado = _ch === 'sem_resposta' && _ult ? Math.floor((agora - _ult) / 86400000) : 0;
+      if (_ch === 'sem_resposta' && c.last_message_direction === 'outbound' && _ult && _vendasDiaBrt(_ult) < _hojeV) cobrar.add(c.phone);
+      leads[c.phone] = { etapa: _ch, parado, antesSR: a.antesSR || '', etapaEm: a.etapaEm || 0, banco: a.banco || '', cobrar: cobrar.has(c.phone), conv: cv.conv, fonte: cv.fonte, lista: a.lista || '', listaEm: a.listaEm || 0, via: a.via || '', de: a.de || null, deNome: a.de ? (nomeDe[a.de] || '') : '', em: a.em || 0 };
     }
     // faxina: quem saiu de Vendas há mais de um dia sai do registro
     const velhos = Object.keys(v.leads).filter(f => !leads[f] && agora - ((v.leads[f] || {}).em || 0) > 86400000);
@@ -8085,7 +8233,7 @@ app.post('/vendas/entrou', async (req, res) => {
   const nome = String((req.body && req.body.atalho) || '').replace(/^\//, '').trim().toLowerCase();
   const g = _vendasGatilho(nome, 'rapida');
   if (!phone || !g) return res.json({ ok: true, moveu: false });
-  try { res.json({ ok: true, ...(await _vendasEntra(req.owner, phone, g.etapa, { lista: g.lista, via: '/' + nome })) }); }
+  try { res.json({ ok: true, ...(await _vendasEntra(req.owner, phone, g.etapa, { lista: g.lista, via: '/' + nome, soDentro: g.soDentro })) }); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 // ela escolheu no cartão o convênio de um lead que estava "sem convênio"
@@ -11707,7 +11855,30 @@ const _iaSugCache = {};   // dona|fone|últimaMsgDoLead → { t, mensagens }
 // tem teto por dia (IA_PRE_TETO_DIA, 400 — 0 desliga).
 const IA_PRE_ESPERA_MS = Math.max(0, parseInt(process.env.IA_PRE_ESPERA_MS || '8000', 10) || 0);
 const IA_PRE_TETO_DIA = Math.max(0, parseInt(process.env.IA_PRE_TETO_DIA || '400', 10) || 0);
-const IA_SUG_GUARDA_MS = 3 * 3600000;
+const IA_SUG_GUARDA_MS = 20 * 3600000; // ⚡ (v496) 20 h (era 3 h): a chave é a última mensagem da conversa — muda sozinha quando alguém fala
+// ⚡ (v496) Ela (15/12): "A parte das sugestões demora para aparecer assim que eu abro a conversa". O servidor já pensa a
+// sugestão quando a mensagem do lead chega, mas ela ficava só na memória do processo por 3 h: de manhã (mensagem da noite)
+// ou depois de um DEPLOY (o processo recomeça), abrir a conversa fazia a IA pensar tudo de novo — 6 a 10 s de espera.
+// Agora a sugestão pensada fica guardada também no banco (settings ia_sug::dona::telefone, uma linha por conversa, a
+// última) e vale enquanto a conversa não mudar e o manual/estilo/guia não mudar (carimbo). Linhas com mais de 2 dias saem.
+const _iaSugGuardaK = (owner, phone) => 'ia_sug::' + (owner || ' ') + '::' + String(phone || '').replace(/\D/g, '');
+const _iaSugCarimbo = mem => String((mem && mem.assinatura) || '').split('|').filter(x => x && !/::exemplos@/.test(x)).sort().join('|');
+async function _iaSugGuardadaLe(owner, phone, chave, mem) {
+  try {
+    const { data } = await supabase.from('settings').select('value').eq('key', _iaSugGuardaK(owner, phone)).maybeSingle();
+    const o = data && data.value ? JSON.parse(data.value) : null;
+    if (!o || o.chave !== chave || o.carimbo !== _iaSugCarimbo(mem) || !o.r || Date.now() - (o.t || 0) > IA_SUG_GUARDA_MS) return null;
+    return o;
+  } catch (_) { return null; }
+}
+function _iaSugGuardadaGrava(owner, phone, chave, mem, r) {
+  try {
+    const v = JSON.stringify({ chave, carimbo: _iaSugCarimbo(mem), t: Date.now(), r });
+    if (v.length > 60000) return;
+    supabase.from('settings').upsert({ key: _iaSugGuardaK(owner, phone), value: v, updated_at: new Date().toISOString() }, { onConflict: 'key' }).then(() => {}, () => {});
+  } catch (_) {}
+}
+setInterval(() => { _soMaestro(async () => { if (!supabase) return; await supabase.from('settings').delete().like('key', 'ia_sug::%').lt('updated_at', new Date(Date.now() - 2 * 86400000).toISOString()); })().catch(() => {}); }, 6 * 3600000);
 // 💰 (v495) TETO DO DIA. Ela (14/12): "Coloque o teto de 90 por dia" — o custo da IA tem de caber em R$ 50/mês. Conta
 // cada sugestão que a IA PENSOU de fato (a guardada, a regra ensinada e o cumprimento montado na tela não contam); no
 // dia em que chega a 90, a sugestão para até a virada do dia (Brasília) com o motivo na tela. IA_TETO_DIA=0: sem teto.
@@ -13096,18 +13267,20 @@ async function _iaAprendeFicha(owner, phone, enviadas, forcar) {
   } catch (e) { console.warn('IA: aprender ficha falhou:', e.message); return null; }
 }
 const _iaMesmoBanco = (a, b) => { const n = x => String(x || '').toLowerCase().replace(/\bbanco\b/g, '').replace(/[^a-z0-9]/g, ''); return !!(n(a) && n(b) && (n(a) === n(b) || n(a).includes(n(b)) || n(b).includes(n(a)))); };
-function _iaFormalizacaoTxt(owner, lead, msgs, bancoDaConversa) {
+function _iaFormalizacaoTxt(owner, lead, msgs, bancoDaConversa, op) {
   const { convenio, fonte } = _iaConvenio(lead, msgs);
-  const fichas = _iaFichas(owner);
-  const banco = bancoDaConversa || '';
+  const fichas = (op && op.antesDoAceite) ? [] : _iaFichas(owner); // 🏦 (v496) antes do aceite: nada de banco nem de ficha
+  const banco = (op && op.antesDoAceite) ? '' : (bancoDaConversa || '');
   let txt = '### CONVÊNIO E FORMALIZAÇÃO DESTE CASO (regra fixa)\n';
+  if (op && op.antesDoAceite) txt += '- O lead ainda não fez o aceite: NÃO fale de banco nem de passo de formalização (autorização, aceite, saldo); siga só a etapa em que ele está.\n';
+  if (op && op.bancoDoAceite) txt += '- Banco desta proposta (tirado do link do aceite que ela enviou): ' + op.bancoDoAceite + '. Use este banco; não use outro que apareça na conversa.\n';
   txt += convenio ? '- Convênio: ' + convenio + ' (visto em: ' + fonte + ').\n' : '- Convênio: NÃO identificado (não é SIAPE nem INSS pelo que se vê). Não descreva passos de formalização de um convênio específico; se a conversa chegou nessa fase, pergunte se é SIAPE ou INSS.\n';
   txt += '- A formalização MUDA conforme o banco e o convênio (ex.: no SIAPE a autorização é no Sou Gov; no INSS é outro caminho). NUNCA use o passo de um convênio no outro, nem o passo de um banco em outro.\n';
   let usadas = fichas.filter(f => (f.convenio === 'TODOS' || !convenio || f.convenio === convenio) && (!banco || !f.banco || _iaMesmoBanco(f.banco, banco)));
   if (banco && usadas.some(f => f.banco)) usadas = usadas.filter(f => !f.banco || _iaMesmoBanco(f.banco, banco));
   if (!convenio) usadas = []; // sem saber o convênio, nenhuma ficha entra (a IA pergunta, em vez de chutar o caminho)
   if (usadas.length) txt += '- Como formaliza (fichas que ELA escreveu — siga à risca; quando o cliente perguntar como fazer, explique por aqui):\n' + usadas.map(f => '  • ' + (f.banco || 'qualquer banco') + ' · ' + (f.convenio === 'TODOS' ? 'SIAPE e INSS' : f.convenio) + ': ' + f.como.replace(/\s*\n\s*/g, ' / ')).join('\n') + '\n';
-  else if (fichas.length) txt += '- Não há ficha de formalização para ' + (banco || 'este banco') + (convenio ? ' no ' + convenio : '') + ': não invente passos; use só o que os exemplos e a conversa mostram.\n';
+  else if (fichas.length && !(op && op.antesDoAceite)) txt += '- Não há ficha de formalização para ' + (banco || 'este banco') + (convenio ? ' no ' + convenio : '') + ': não invente passos; use só o que os exemplos e a conversa mostram.\n';
   return { txt: txt + '\n', convenio, fonte, fichas: usadas.length };
 }
 // Monta e pede a sugestão. Devolve { mensagens, itens, model } — nunca envia nada.
@@ -13150,7 +13323,9 @@ async function _iaSugere(owner, phone, forcar, opts) {
   const ult = msgs[msgs.length - 1];
   if (!treino && ult.account_id && await _ehContaPC(ult.account_id)) return { mensagens: [], definitivo: true, motivo: 'conversa do WhatsApp do PC — a IA fica de fora do número pessoal' }; // 💻 (v444)
   const chave = (owner || ' ') + '|' + phone + '|' + ult.id + '|' + ult.direction;
-  const c = _iaSugCache[chave];
+  let c = _iaSugCache[chave];
+  // ⚡ (v496) não está na memória do processo (de manhã, depois de um DEPLOY)? a pensada quando o lead falou está no banco
+  if (!c && !forcar && !treino && supabase) { const g = await _iaSugGuardadaLe(owner, phone, chave, mem); if (g) c = _iaSugCache[chave] = { t: g.t, r: g.r }; }
   if (c && !forcar && !treino && Date.now() - c.t < IA_SUG_GUARDA_MS) { let _rp = []; try { _rp = (await _iaCatalogo(owner)).rapidas; } catch (_) {} return _iaComSaudacao(c.r, ult.timestamp, _rp, null, _iaSaudInfo(todas)); } // (v455: 3 h — a chave já muda a cada mensagem nova da conversa)
   // 🏁 (v464) UM PEDIDO SÓ POR VEZ para o mesmo ponto da conversa: o servidor adianta a sugestão quando a mensagem
   // chega e a tela pede a mesma ao abrir — os dois ao mesmo tempo faziam DUAS chamadas à IA e podiam dar respostas
@@ -13221,7 +13396,17 @@ async function _iaSugere(owner, phone, forcar, opts) {
   } catch (_) {}
   // 🪪 (v421) convênio (SIAPE/INSS) + ficha de formalização do banco desta conversa
   let formTxt = '', formInfo = { convenio: '', fonte: '', fichas: 0 };
-  try { const naConv2 = _iaBancoDaConversa(todas); formInfo = _iaFormalizacaoTxt(owner, lead, todas, naConv2.length ? naConv2[naConv2.length - 1].banco : ''); formTxt = formInfo.txt; } catch (_) {}
+  // 🏦 (v496) a etapa de Vendas decide: antes do aceite, só a etapa (sem banco nem ficha); do aceite em diante, o banco do
+  // link do aceite (se o link não diz, o da conversa). Só na conta principal; o treino segue como antes.
+  let _antesDoAceite = false, _bancoDoAceite = '', _etapaVendas = '';
+  if (!treino && _vendasDona(owner)) try {
+    const _m0 = await _vendasMapa(owner); _etapaVendas = _m0.porId[lead && lead.stage_id] || '';
+    const _v0 = await _vendasLe(owner); const _f0 = phoneVariants(phone).find(x => _v0.leads[x]); const _a0 = (_f0 && _v0.leads[_f0]) || {};
+    const _ref = _etapaVendas === 'sem_resposta' ? (_a0.antesSR || 'simulacao') : _etapaVendas;
+    _antesDoAceite = !_ref || VENDAS_ORDEM[_ref] == null || VENDAS_ORDEM[_ref] < VENDAS_ORDEM.aceite;
+    if (!_antesDoAceite) _bancoDoAceite = _a0.banco || '';
+  } catch (_) {}
+  try { const naConv2 = _iaBancoDaConversa(todas); formInfo = _iaFormalizacaoTxt(owner, lead, todas, _bancoDoAceite || (naConv2.length ? naConv2[naConv2.length - 1].banco : ''), { antesDoAceite: _antesDoAceite, bancoDoAceite: _bancoDoAceite }); formTxt = formInfo.txt; } catch (_) {}
   const nome = String((lead && lead.name) || '').trim();
   const primeiro = nome.split(/\s+/)[0] || '';
   // ⚡ respostas rápidas e 🤖 bots dela: a IA sugere USAR o que já existe em vez de reescrever o bloco padrão
@@ -13354,7 +13539,9 @@ async function _iaSugere(owner, phone, forcar, opts) {
   } else {
     // 💰 (v495) teto do dia: chegou a IA_TETO_DIA sugestões pensadas hoje → para até amanhã (definitivo: a tela não insiste)
     if (IA_TETO_DIA > 0 && (await _iaTetoUsadas(owner)) >= IA_TETO_DIA) return { mensagens: [], itens: [], definitivo: true, teto_dia: true, motivo: 'limite do dia: ' + IA_TETO_DIA + ' sugestões da IA (volta amanhã)' };
+    var _tIA0 = Date.now();
     ({ texto, model } = await _iaChamaGroq(sys, usrFinal + (_fim ? '' : _iaTamanhoTxt(exemplos)), owner)); // 📏 (v478) no tamanho que ela usa
+    var _tIA = Date.now() - _tIA0;
     try { await _iaPlacarSoma(owner, ['ia']); } catch (_) {} // 💰 (v495) conta para o teto do dia (só depois que a IA respondeu)
   }
   // 🎯 filtro dos itens: rápida/bot só com momento cadastrado; texto que é de rápida/bot vira o
@@ -13449,12 +13636,12 @@ async function _iaSugere(owner, phone, forcar, opts) {
     estado_inventado: _inventadas, enrolacao_cortada: _enroladas, // (v442) tiradas por afirmar o que só ela vê no banco · frases de enchimento cortadas
     quase_repetidas: _quaseRep, despedida: !!_fim, // (v441) tiradas por repetir o que ela acabou de dizer · o lead só se despediu
     momentos: itensSemRep.filter(it => it.tipo !== 'texto').map(it => ({ tipo: it.tipo, nome: it.tipo === 'rapida' ? '/' + it.atalho : it.nome, momento: it.tipo === 'rapida' ? _momento(String(quando.rapidas[it.atalho] || '').trim(), usos.rapidas[it.atalho]) : _momento(String(quando.bots[it.id] || '').trim(), usos.bots[it.id]) })),
-    convenio: formInfo.convenio || '', convenio_fonte: formInfo.fonte || '', fichas_usadas: formInfo.fichas || 0,
+    convenio: formInfo.convenio || '', convenio_fonte: formInfo.fonte || '', fichas_usadas: formInfo.fichas || 0, antes_do_aceite: _antesDoAceite, banco_do_aceite: _bancoDoAceite,
     exemplos_de_outro_convenio: mem.exemplos.length - _exConv.length, // (v465) deixados de fora por serem do outro convênio (INSS × SIAPE)
     fase: { etapa: etapa || '', vendas: _vChave || '', guia: guiaTxt ? guiaTxt.split('\n').filter(l => /^\[.+\]$/.test(l)).map(l => l.slice(1, -1)) : [], nunca_do_guia: _nuncaGuia, cobranca: /HOJE É DIA DE COBRANÇA/.test(vendasTxt), dias_uteis_desde_minha: _ultMinha ? _iaDiasUteis(_ultMinha.timestamp) : null, dias_uteis_desde_inicio: _pri ? _iaDiasUteis(_pri.timestamp) : null, resumo_antigo: !!resumoAntigo, mensagens_lidas: msgs.length + antigas.length },
     modelo: model, tempo_ms: Date.now() - _t0,
   };
-  console.log('IA sugestão em ' + ((Date.now() - _t0) / 1000).toFixed(1) + ' s (' + model + ', ' + (usr.length / 4 | 0) + ' tokens aprox.)');
+  console.log('IA sugestão em ' + ((Date.now() - _t0) / 1000).toFixed(1) + ' s (' + model + ', ' + (usr.length / 4 | 0) + ' tokens aprox.' + (typeof _tIA === 'number' ? '; a IA levou ' + (_tIA / 1000).toFixed(1) + ' s' : '') + ')');
   const r = { mensagens, itens, model, ultima_id: ult.id, lead: doLead.map(_iaLinha), contexto: msgs.slice(Math.max(0, msgs.length - doLead.length - 4), msgs.length - doLead.length).map(_iaLinha),
     transcricoes: doLead.filter(m => m.type === 'audio' && m.transcript).map(m => String(m.transcript).slice(0, 600)), explicacao }; // o app mostra o que o lead disse no áudio
   // 🔍 Sem sugestão? Ela quer saber O MOTIVO em cada caso (e o app não fica tentando de novo à toa)
@@ -13463,7 +13650,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
     r.motivo = brutosIt.length ? 'a IA só sugeriu texto que você já tinha mandado nesta conversa, eco da fala do lead ou resposta pronta fora do momento cadastrado'
              : 'a IA achou que não havia o que responder a esta fala (só agradecimento, encerramento, figurinha…)';
   }
-  if (itens.length && !treino) _iaSugCache[chave] = { t: Date.now(), r }; // resposta vazia não fica guardada: o ↻ dela pede de novo
+  if (itens.length && !treino) { _iaSugCache[chave] = { t: Date.now(), r }; _iaSugGuardadaGrava(owner, phone, chave, mem, r); } // resposta vazia não fica guardada: o ↻ dela pede de novo
   if (_curta) r.explicacao.confirmacao_curta = _curta.texto;
   if (treino) return r;
   try { if (ult.direction !== 'outbound') _iaPontoSug(owner, phone, itens.length); } catch (_) {} // 📊 (v478)
@@ -14907,7 +15094,7 @@ let _settings = {};
 // configuração e fotos de fluxo de bot). Elas são grandes, ninguém lê da memória
 // (todas as rotas buscam direto no banco) e, sem esta exclusão, elas empurrariam
 // as configurações de verdade para fora do limite de linhas da consulta.
-const _SETTINGS_PESADAS = /^(bkp::|hist::|bot_snap::|msg_trash::|ia_mem::|ia_resumo::)/;
+const _SETTINGS_PESADAS = /^(bkp::|hist::|bot_snap::|msg_trash::|ia_mem::|ia_resumo::|ia_sug::)/;
 async function loadSettings() {
   if (!supabase) return;
   try {
@@ -14918,7 +15105,7 @@ async function loadSettings() {
       // antes eram baixadas a cada 5 min e só depois descartadas aqui
       const { data, error } = await supabase.from('settings').select('key, value')
         .not('key', 'like', 'bkp::%').not('key', 'like', 'hist::%').not('key', 'like', 'bot_snap::%')
-        .not('key', 'like', 'msg_trash::%').not('key', 'like', 'ia_mem::%').not('key', 'like', 'ia_resumo::%')
+        .not('key', 'like', 'msg_trash::%').not('key', 'like', 'ia_mem::%').not('key', 'like', 'ia_resumo::%').not('key', 'like', 'ia_sug::%')
         .order('key', { ascending: true }).range(p * 1000, p * 1000 + 999);
       if (error) throw error;
       if (!data || !data.length) break;
@@ -16325,7 +16512,7 @@ app.delete('/equipe/:email', async (req, res) => {
 });
 
 // 🔒 Chaves de settings que NUNCA passam pela rota genérica (segredos/globais)
-const _SETTINGS_PROIBIDAS = /^(maestro_bg|gasto_banco::.*|owner_default|owner_aliases|vapid_keys|acesso_liberado|pagamento_cfg|custos_cfg(::.*)?|auditoria(::.*)?|bkp::.*|billing(::.*)?|equipe_papel(::.*)?|aceite(::.*)?|api_token(::.*)?|notices(::.*)?|drip_rules(::.*)?|sheets_sync(::.*)?|agendadas(::.*)?|acoes_agendadas(::.*)?|auto_log(::.*)?|tag_cores(::.*)?|equipe_acesso(::.*)?|hist::.*|bot_snap::.*|tmpl_lixeira(::.*)?|msg_trash(::.*)?|ia_mem::.*|ia_resumo::.*|ia_quando::.*|tarefa_tipos(::.*)?|.*token.*|.*secret.*)$/i;
+const _SETTINGS_PROIBIDAS = /^(maestro_bg|gasto_banco::.*|owner_default|owner_aliases|vapid_keys|acesso_liberado|pagamento_cfg|custos_cfg(::.*)?|auditoria(::.*)?|bkp::.*|billing(::.*)?|equipe_papel(::.*)?|aceite(::.*)?|api_token(::.*)?|notices(::.*)?|drip_rules(::.*)?|sheets_sync(::.*)?|agendadas(::.*)?|acoes_agendadas(::.*)?|auto_log(::.*)?|tag_cores(::.*)?|equipe_acesso(::.*)?|hist::.*|bot_snap::.*|tmpl_lixeira(::.*)?|msg_trash(::.*)?|ia_mem::.*|ia_resumo::.*|ia_sug::.*|ia_quando::.*|tarefa_tipos(::.*)?|.*token.*|.*secret.*)$/i;
 // ── PÁGINA PÚBLICA (Termos e Privacidade) ──────────────────────────
 // privacy.html e terms.html ficam FORA do login: a Meta, o cliente e qualquer
 // pessoa precisam conseguir abrir. Estas páginas mostram a razão social, o CNPJ
@@ -18079,6 +18266,7 @@ app.post('/evolution-webhook', async (req, res) => {
         if (!fromMe && type === 'text' && content) {
           try { _botCuidouQr = !!(await handleBotReply(phone, content, ownerEmail)); } catch(be) { console.error('Bot reply error:', be.message); }
         }
+        if (!fromMe && type !== 'reaction') _vendasVoltou(ownerEmail, phone).catch(e => console.error('Vendas (voltou):', e.message)); // 🧭 (v496)
         if (!fromMe && !_botCuidouQr) _iaPreAquece(ownerEmail, phone); // ⚡ (v455) sugestão pronta antes de ela abrir a conversa
         if (!fromMe) {
           const n8nUrl = _cfg('n8n_webhook_url', ownerEmail); // n8n da DONA desta conta
@@ -18107,4 +18295,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
