@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 497;
+const SERVER_VER = 498;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -7953,6 +7953,7 @@ function _vendasDoTexto(txt) {
   if (/pode realizar a anuencia/.test(t)) return 'pagamento';
   if (/vou liberar em sistema|portabilidades foram realizadas/.test(t)) return 'aguardando_margem';
   if (/recebemos o saldo|podemos seguir com a portabilidade/.test(t)) return 'saldo_chegou';
+  if (/novo contrato|valor liberado/.test(t) && !/solicitacao (de|do) saldo|para (a )?portabilidade/.test(t)) return null; // 🏦 (v498) não é portabilidade (ela: ignorar)
   if ((/\baceite\b/.test(t) && /https?:\/\//.test(t)) || /segue (o )?aceite/.test(t)) return 'aceite';
   if (/segue (a )?simulacao/.test(t)) return 'simulacao';
   return null;
@@ -7962,8 +7963,19 @@ async function _vendasTexto(owner, phone, txt) {
   if (!_vendasDona(owner) || !supabase) return null;
   const ch = _vendasDoTexto(txt);
   if (!ch) return null;
-  const bk = ch === 'aceite' ? _vendasBancoDoLink(txt) : null;
-  return _vendasEntra(owner, phone, ch, { via: 'mensagem', banco: bk && bk.banco, dominio: bk && bk.dominio });
+  if (ch !== 'aceite') return _vendasEntra(owner, phone, ch, { via: 'mensagem' });
+  // 🏦🏦 (v498) cada link da mensagem: banco novo, redigitação, mais um contrato, dia do saldo ou reenvio
+  const blocos = _vendasAceites(txt).filter(x => x.tipo !== 'novo');
+  if (!blocos.length) return _vendasEntra(owner, phone, ch, { via: 'mensagem' });
+  if (blocos.some(x => /\s\/\s/.test(x.banco || ''))) { let brb = false; try { brb = await _vendasBrbNaConversa(owner, phone); } catch (_) {} if (brb) blocos.forEach(x => { if (/^BRB \//.test(x.banco || '')) x.banco = 'BRB'; }); }
+  const v = await _vendasLe(owner); const f = phoneVariants(phone).find(x => v.leads[x]); const a = (f && v.leads[f]) || {};
+  let antes = a.bancos;
+  if (!Array.isArray(antes)) {
+    try { antes = await _vendasBancosDoHistorico(owner, phone, txt); } catch (e) { console.error('Vendas (bancos do histórico):', e.message); antes = []; }
+    if (!antes.length && a.bancoDominio) antes = [{ chave: _vendasChaveBanco(a), banco: a.banco || '', dominio: a.bancoDominio, em: a.aceiteEm || Date.now(), links: [], parcelas: [], legado: true }];
+  }
+  const d = _vendasAceiteDecide(antes, blocos, Date.now());
+  return _vendasEntra(owner, phone, ch, { via: 'mensagem', volta: d.volta, bancos: d.bancos, bancoAtual: d.atual, eventos: d.eventos });
 }
 // 🏦 (v496) Ela (14/12): "Na sugestão da IA, inclua a etapa do pipeline do lead e, a partir do aceite, o banco tirado do
 // link do aceite que eu enviei. Antes do aceite, use só a etapa." O link do Gerador de aceite diz o banco pelo endereço.
@@ -7971,6 +7983,9 @@ async function _vendasTexto(owner, phone, txt) {
 const _VENDAS_BANCOS_LINK = [
   [/(^|\.)prb\.b\.br$|parana/, 'Paraná Banco'], [/safra/, 'Safra'], [/facta/, 'Facta'], [/bancopan|(^|\.)pan\.com/, 'PAN'], [/digio/, 'Digio'],
   [/daycoval|(^|\.)dcy\.app$/, 'Daycoval'], [/(^|\.)c6bank|(^|\.)c6\./, 'C6'], [/bmg/, 'BMG'], [/bancointer|(^|\.)inter\.co/, 'Inter'], [/mercantil/, 'Mercantil'], [/agibank/, 'Agibank'],
+  // 🏦 (v498) ela (15/12): id.unico.io = "Fintech do Corban (INSS)"; sign.redconsig.com.br = "BRB e Red Bank" (o endereço
+  // não diz qual dos dois: vira BRB só quando a conversa do lead cita o BRB — senão fica "BRB / Red Bank", sem ficha)
+  [/(^|\.)unico\.io$/, 'Fintech do Corban'], [/(^|\.)redconsig\.com\.br$/, 'BRB / Red Bank'],
 ];
 function _vendasBancoDoLink(txt) {
   const m = /https?:\/\/([a-z0-9.-]+)/i.exec(String(txt || ''));
@@ -7978,6 +7993,86 @@ function _vendasBancoDoLink(txt) {
   const dominio = m[1].toLowerCase();
   const achou = _VENDAS_BANCOS_LINK.find(x => x[0].test(dominio));
   return { dominio, banco: achou ? achou[1] : '' };
+}
+// 🏦🏦 (v498) VÁRIAS PROPOSTAS POR LEAD. Ela (15/12): "Um lead pode ter mais de uma proposta… 1. Dois bancos ao mesmo
+// tempo: guarde todos os bancos do lead, cada um com a data do seu link de aceite. 2. Troca de banco… Link de
+// portabilidade de outro banco volta o lead para Aceite enviado. 3. Redigitação no mesmo banco… o novo link substitui o
+// anterior e volta o lead para Aceite enviado, sem contar como banco novo… no Paraná, o link de refinanciamento que mando
+// no dia do saldo é da mesma proposta… A etapa e a sugestão da IA seguem sempre o aceite mais recente."
+// Cada link vem num bloco 🟢 dela, e as palavras do bloco dizem o tipo (conferido nos 162 links dos 60 dias dela):
+//   "solicitação de saldo" (ou só "aceite") = proposta · "para portabilidade" = o link do dia do saldo (mesma proposta)
+//   "novo contrato… valor liberado" = não é portabilidade (ela, 15/12: ignorar)
+// Mesmo banco com parcela diferente = mais um contrato da mesma proposta (ela, 15/12). O mesmo link de novo = reenvio.
+function _vendasAceites(txt) {
+  const s = String(txt || '');
+  const pedacos = s.indexOf('🟢') >= 0 ? s.split('🟢') : [s];
+  const todos = [];
+  for (const p of pedacos) {
+    const lk = /https?:\/\/[^\s<>"']+/i.exec(p);
+    if (!lk) continue;
+    const t = _vendasNorm(p);
+    const tipo = /novo contrato|valor liberado/.test(t) ? 'novo' : /para (a )?portabilidade/.test(t) ? 'port' : /solicitacao (de|do) saldo/.test(t) ? 'saldo' : /\baceite\b/.test(t) ? 'aceite' : '';
+    const link = lk[0].replace(/[.,;:!?)\]]+$/, '').slice(0, 300);
+    const bk = _vendasBancoDoLink(link) || { dominio: '', banco: '' };
+    const parcelas = [...new Set((t.match(/r\$\s?[0-9.]+,[0-9]{1,2}/g) || []).map(x => x.replace(/[^0-9,]/g, '')))].sort();
+    todos.push({ tipo, link, dominio: bk.dominio, banco: bk.banco, parcelas });
+  }
+  const comTipo = todos.filter(x => x.tipo);
+  if (comTipo.length) return comTipo;
+  return todos.length && /\baceite\b/.test(_vendasNorm(s)) ? [Object.assign(todos[0], { tipo: 'aceite' })] : [];
+}
+// o mesmo banco conta uma vez (pelo nome; sem nome, pelo endereço). "BRB" e "BRB / Red Bank" são a mesma chave.
+const _vendasChaveBanco = x => { const n = _vendasNorm((x && (x.banco || x.dominio)) || ''); return /^brb\b/.test(n) ? 'brb' : n; };
+// bancos que o lead já tinha + os blocos desta mensagem → a nova lista, se volta para "Aceite enviado" e qual é o atual
+function _vendasAceiteDecide(bancos, blocos, agora) {
+  const lista = (Array.isArray(bancos) ? bancos : []).map(x => Object.assign({}, x, { links: [].concat(x.links || []), parcelas: [].concat(x.parcelas || []) }));
+  const nesta = new Set(), eventos = [];
+  let volta = false, atual = '';
+  const dentro = (as, bs) => as.every(x => bs.includes(x));
+  const junta = (e, bl) => { if (!e.links.includes(bl.link)) e.links.push(bl.link); bl.parcelas.forEach(x => { if (!e.parcelas.includes(x)) e.parcelas.push(x); }); };
+  for (const bl of (blocos || [])) {
+    if (!bl || !bl.tipo) continue;
+    if (bl.tipo === 'novo') { eventos.push('novo contrato'); continue; } // não é portabilidade: não mexe em nada
+    const ch = _vendasChaveBanco(bl);
+    if (!ch) continue;
+    const pc = [].concat(bl.parcelas || []);
+    const b2 = { link: bl.link, parcelas: pc };
+    let e = lista.find(x => x.chave === ch);
+    if (e && bl.banco && e.banco !== bl.banco && /\s\/\s/.test(e.banco || '')) e.banco = bl.banco; // "BRB / Red Bank" → "BRB"
+    if (bl.tipo === 'port') { // o link do dia do saldo: mesma proposta — não volta etapa, não conta banco novo
+      if (!e) lista.push({ chave: ch, banco: bl.banco || '', dominio: bl.dominio || '', em: agora, links: [], parcelas: pc.slice(), diaDoSaldo: true });
+      eventos.push('dia do saldo'); continue;
+    }
+    if (!e) {
+      lista.push({ chave: ch, banco: bl.banco || '', dominio: bl.dominio || '', em: agora, links: [bl.link], parcelas: pc.slice() });
+      volta = true; atual = ch; nesta.add(ch); eventos.push(lista.length > 1 ? 'banco novo' : 'primeira proposta'); continue;
+    }
+    if (nesta.has(ch)) { junta(e, b2); continue; } // vários links do mesmo banco na mesma mensagem: tudo é desta proposta
+    if (e.legado) { e.links = [bl.link]; e.parcelas = pc.slice(); delete e.legado; eventos.push('reenvio'); continue; } // guardado antes do v498 sem o link: não se sabe — não volta
+    if (!e.diaDoSaldo && e.links.includes(bl.link) && dentro(pc, e.parcelas)) { eventos.push('reenvio'); continue; } // o mesmo link de novo
+    if (dentro(pc, e.parcelas) && !e.diaDoSaldo) { e.links = [bl.link]; eventos.push('redigitação'); } // mesmo banco, mesma parcela, link novo: substitui
+    else { junta(e, b2); eventos.push('mais um contrato'); } // mesmo banco, parcela diferente: mais um contrato da mesma proposta
+    delete e.diaDoSaldo; e.em = agora; volta = true; atual = ch; nesta.add(ch);
+  }
+  lista.forEach(e => { e.links = e.links.slice(-6); e.parcelas = e.parcelas.slice(-12); });
+  return { bancos: lista.slice(-10), volta, atual, eventos };
+}
+// a primeira vez que o lead passa por aqui: refaz os bancos pelos links que ela já mandou (até 120 dias), para um
+// reenvio de link antigo não ser lido como banco novo
+async function _vendasBancosDoHistorico(owner, phone, txtAgora) {
+  const { data, error } = await supabase.from('messages').select('content, timestamp').eq('owner', owner).eq('direction', 'outbound')
+    .in('phone', phoneVariants(phone)).like('content', '%://%').gte('timestamp', new Date(Date.now() - 120 * 864e5).toISOString()).order('timestamp', { ascending: true }).limit(400);
+  if (error) throw new Error(error.message);
+  const ms = (data || []).slice();
+  for (let i = ms.length - 1; i >= 0; i--) { if (ms[i].content === txtAgora && Date.now() - new Date(ms[i].timestamp).getTime() < 5 * 60000) { ms.splice(i, 1); break; } } // a que acabou de sair já pode estar gravada
+  let bancos = [];
+  for (const m of ms) { const bl = _vendasAceites(m.content); if (bl.length) bancos = _vendasAceiteDecide(bancos, bl, new Date(m.timestamp).getTime() || Date.now()).bancos; }
+  return bancos;
+}
+async function _vendasBrbNaConversa(owner, phone) {
+  const { data, error } = await supabase.from('messages').select('content').eq('owner', owner).in('phone', phoneVariants(phone)).order('timestamp', { ascending: false }).limit(300);
+  if (error) return false;
+  return (data || []).some(m => /\bbrb\b/i.test(String(m.content || '')));
 }
 // convênio do lead em Vendas: etiqueta/nome/notas (igual à IA) → o que ela escolheu no cartão → a lista que foi enviada
 function _vendasConv(a, lead) {
@@ -8002,7 +8097,9 @@ async function _vendasEntra(owner, phone, chave, info) {
   if (info && info.soDentro && (!onde || onde === 'finalizado')) return { moveu: false, motivo: 'fora de Vendas', phone: c.phone, stage_id: c.stage_id, chave: onde };
   // só para a FRENTE: já está nesta etapa ou adiante → fica (ex.: o 2º aceite do Paraná, depois do saldo, não volta o
   // lead para "Aceite enviado"; mandar a lista de novo não puxa para Documentos). De "Sem resposta" pode ir para qualquer uma.
-  const fica = !!onde && onde !== 'sem_resposta' && VENDAS_ORDEM[onde] != null && VENDAS_ORDEM[chave] != null && VENDAS_ORDEM[onde] >= VENDAS_ORDEM[chave];
+  // 🏦🏦 (v498) exceção: link de proposta de banco novo ou redigitado VOLTA o lead para "Aceite enviado" (de qualquer etapa)
+  const fica = (info && info.volta && chave === 'aceite') ? onde === 'aceite'
+    : !!onde && onde !== 'sem_resposta' && VENDAS_ORDEM[onde] != null && VENDAS_ORDEM[chave] != null && VENDAS_ORDEM[onde] >= VENDAS_ORDEM[chave];
   if (!fica) {
     const { error } = await supabase.from('contacts').update({ stage_id: alvo }).eq('phone', c.phone).eq('owner', owner);
     if (error) throw new Error(error.message);
@@ -8013,7 +8110,14 @@ async function _vendasEntra(owner, phone, chave, info) {
     else if (!a.em) a.em = Date.now();
     if (info && info.lista) { a.lista = info.lista; a.listaEm = Date.now(); a.via = String(info.via || '').slice(0, 60); }
     if (!fica) { a.etapa = chave; a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; } // 🧭 (v496) quando entrou NESTA etapa
-    if (info && info.dominio && !a.bancoDominio) { a.bancoDominio = String(info.dominio).slice(0, 80); a.banco = info.banco || ''; a.aceiteEm = Date.now(); } // 🏦 (v496) o 1º aceite diz o banco
+    if (info && info.volta && fica) { a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; } // 🏦🏦 (v498) já estava em Aceite: o prazo recomeça
+    if (info && Array.isArray(info.bancos)) { // 🏦🏦 (v498) todos os bancos; o atual é o do aceite mais recente
+      a.bancos = info.bancos;
+      const naLista = k => k && info.bancos.find(x => x.chave === k);
+      const props = info.bancos.filter(x => !x.diaDoSaldo);
+      const at = naLista(info.bancoAtual) || naLista(a.bancoAtual) || (props.length ? props : info.bancos).slice().sort((x, y) => (y.em || 0) - (x.em || 0))[0];
+      if (at) { a.bancoAtual = at.chave; a.banco = at.banco || ''; a.bancoDominio = String(at.dominio || '').slice(0, 80); a.aceiteEm = at.em || Date.now(); }
+    } else if (info && info.dominio && !a.bancoDominio) { a.bancoDominio = String(info.dominio).slice(0, 80); a.banco = info.banco || ''; a.aceiteEm = Date.now(); } // 🏦 (v496) o 1º aceite diz o banco
     v.leads[c.phone] = a;
   });
   // 🏷️ a lista (INSS ou SIAPE) foi enviada e o lead está em "Documentos": entra a etiqueta "digitar"
@@ -8023,7 +8127,7 @@ async function _vendasEntra(owner, phone, chave, info) {
     try { etiqueta = _vendasTagDigitar(owner); await addTagToContact(c.phone, owner, etiqueta); }
     catch (e) { console.error('Vendas (etiqueta digitar):', e.message); etiqueta = ''; }
   }
-  return { moveu: !fica, phone: c.phone, stage_id: fica ? c.stage_id : alvo, chave: fica ? onde : chave, etiqueta };
+  return { moveu: !fica, phone: c.phone, stage_id: fica ? c.stage_id : alvo, chave: fica ? onde : chave, etiqueta, ...(info && info.eventos ? { eventos: info.eventos } : {}) };
 }
 // a etiqueta "digitar" com a grafia que ELA já usa no catálogo (o bot de orientações tira a etiqueta pelo nome exato)
 function _vendasTagDigitar(owner) {
@@ -8218,7 +8322,7 @@ app.get('/vendas', async (req, res) => {
       const _ch = m.porId[c.stage_id], _ult = c.last_message_at ? new Date(c.last_message_at).getTime() : 0;
       const parado = _ch === 'sem_resposta' && _ult ? Math.floor((agora - _ult) / 86400000) : 0;
       if (_ch === 'sem_resposta' && c.last_message_direction === 'outbound' && _ult && _vendasDiaBrt(_ult) < _hojeV) cobrar.add(c.phone);
-      leads[c.phone] = { etapa: _ch, parado, antesSR: a.antesSR || '', etapaEm: a.etapaEm || 0, banco: a.banco || '', cobrar: cobrar.has(c.phone), conv: cv.conv, fonte: cv.fonte, lista: a.lista || '', listaEm: a.listaEm || 0, via: a.via || '', de: a.de || null, deNome: a.de ? (nomeDe[a.de] || '') : '', em: a.em || 0 };
+      leads[c.phone] = { etapa: _ch, parado, antesSR: a.antesSR || '', etapaEm: a.etapaEm || 0, banco: a.banco || '', bancos: (a.bancos || []).map(x => ({ banco: x.banco || x.dominio || '', em: x.em || 0, atual: x.chave === a.bancoAtual, diaDoSaldo: !!x.diaDoSaldo })), cobrar: cobrar.has(c.phone), conv: cv.conv, fonte: cv.fonte, lista: a.lista || '', listaEm: a.listaEm || 0, via: a.via || '', de: a.de || null, deNome: a.de ? (nomeDe[a.de] || '') : '', em: a.em || 0 };
     }
     // faxina: quem saiu de Vendas há mais de um dia sai do registro
     const velhos = Object.keys(v.leads).filter(f => !leads[f] && agora - ((v.leads[f] || {}).em || 0) > 86400000);
@@ -13312,10 +13416,12 @@ function _iaFormalizacaoTxt(owner, lead, msgs, bancoDaConversa, op) {
   const banco = (op && op.antesDoAceite) ? '' : (bancoDaConversa || '');
   let txt = '### CONVÊNIO E FORMALIZAÇÃO DESTE CASO (regra fixa)\n';
   if (op && op.antesDoAceite) txt += '- O lead ainda não fez o aceite: NÃO fale de banco nem de passo de formalização (autorização, aceite, saldo); siga só a etapa em que ele está.\n';
-  if (op && op.bancoDoAceite) txt += '- Banco desta proposta (tirado do link do aceite que ela enviou): ' + op.bancoDoAceite + '. Use este banco; não use outro que apareça na conversa.\n';
+  const _bancoDuplo = /\s\/\s/.test(banco); // 🏦🏦 (v498) "BRB / Red Bank": o link não diz qual dos dois
+  if (op && op.bancoDoAceite) txt += _bancoDuplo ? '- Banco desta proposta: ' + op.bancoDoAceite.replace(/\s\/\s/, ' ou ') + ' (o link do aceite não diz qual dos dois): não afirme qual é, nem use passo de formalização de um deles.\n'
+    : '- Banco desta proposta (tirado do link do aceite que ela enviou): ' + op.bancoDoAceite + '. Use este banco; não use outro que apareça na conversa.\n';
   txt += convenio ? '- Convênio: ' + convenio + ' (visto em: ' + fonte + ').\n' : '- Convênio: NÃO identificado (não é SIAPE nem INSS pelo que se vê). Não descreva passos de formalização de um convênio específico; se a conversa chegou nessa fase, pergunte se é SIAPE ou INSS.\n';
   txt += '- A formalização MUDA conforme o banco e o convênio (ex.: no SIAPE a autorização é no Sou Gov; no INSS é outro caminho). NUNCA use o passo de um convênio no outro, nem o passo de um banco em outro.\n';
-  let usadas = fichas.filter(f => (f.convenio === 'TODOS' || !convenio || f.convenio === convenio) && (!banco || !f.banco || _iaMesmoBanco(f.banco, banco)));
+  let usadas = fichas.filter(f => (f.convenio === 'TODOS' || !convenio || f.convenio === convenio) && (!banco || !f.banco || (!_bancoDuplo && _iaMesmoBanco(f.banco, banco))));
   if (banco && usadas.some(f => f.banco)) usadas = usadas.filter(f => !f.banco || _iaMesmoBanco(f.banco, banco));
   if (!convenio) usadas = []; // sem saber o convênio, nenhuma ficha entra (a IA pergunta, em vez de chutar o caminho)
   if (usadas.length) txt += '- Como formaliza (fichas que ELA escreveu — siga à risca; quando o cliente perguntar como fazer, explique por aqui):\n' + usadas.map(f => '  • ' + (f.banco || 'qualquer banco') + ' · ' + (f.convenio === 'TODOS' ? 'SIAPE e INSS' : f.convenio) + ': ' + f.como.replace(/\s*\n\s*/g, ' / ')).join('\n') + '\n';
@@ -18371,4 +18477,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasAceites, _vendasAceiteDecide, _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
