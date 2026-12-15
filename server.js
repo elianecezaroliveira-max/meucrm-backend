@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 499;
+const SERVER_VER = 500;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -11986,7 +11986,8 @@ setInterval(() => { _soMaestro(async () => { if (!supabase) return; await supaba
 // 💰 (v495) TETO DO DIA. Ela (14/12): "Coloque o teto de 90 por dia" — o custo da IA tem de caber em R$ 50/mês. Conta
 // cada sugestão que a IA PENSOU de fato (a guardada, a regra ensinada e o cumprimento montado na tela não contam); no
 // dia em que chega a 90, a sugestão para até a virada do dia (Brasília) com o motivo na tela. IA_TETO_DIA=0: sem teto.
-const IA_TETO_DIA = Math.max(0, parseInt(process.env.IA_TETO_DIA || '90', 10) || 0);
+// 🔓 (v500) Ela (15/12): "Tira o limite de sugestões por dia" — sem teto (0). Para voltar a ter, IA_TETO_DIA=90 no Railway.
+const IA_TETO_DIA = Math.max(0, parseInt(process.env.IA_TETO_DIA || '0', 10) || 0);
 const _iaPreT = new Map(), _iaPreFila = [];
 const _iaPre = { rodando: false, dia: '', n: 0, pausaAte: 0, feitas: 0, puladas: 0 };
 // ═════════ 📈 (v478) MAIS SUGESTÕES APROVEITADAS — o que as recusadas dela mostraram (03/12) ═════════
