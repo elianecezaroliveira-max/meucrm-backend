@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 498;
+const SERVER_VER = 499;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -13295,7 +13295,7 @@ function _iaExtraiItens(texto, rapidas, bots, soTexto) {
       // soTexto: a sugestão é só mensagem personalizada — atalho vira o TEXTO da resposta
       // rápida e bot é descartado (ela dispara pelo "/" e pelo "#" quando quiser)
       if (b.rapida != null) { const r = (rapidas || []).find(x => norm(x.atalho) === norm(b.rapida)); if (r && !_iaTemLink(r.texto) && (r.texto || !soTexto)) out.push(soTexto ? { tipo: 'texto', texto: r.texto } : { tipo: 'rapida', atalho: r.atalho, texto: r.texto, previa: r.previa, anexo: r.anexo }); continue; }
-      if (b.bot != null) { if (soTexto) continue; const al = String(b.bot).trim().toLowerCase(); const bt = (bots || []).find(x => x.nome.toLowerCase() === al || x.id === String(b.bot)); if (bt) out.push({ tipo: 'bot', id: bt.id, nome: bt.nome }); continue; }
+      if (b.bot != null) { if (soTexto) continue; const al = String(b.bot).trim().toLowerCase(); const bt = (bots || []).find(x => x.nome.toLowerCase() === al || x.id === String(b.bot)) || (bots || []).find(x => norm(x.nome) === norm(b.bot)); if (bt) out.push({ tipo: 'bot', id: bt.id, nome: bt.nome }); continue; } // (v499) sem acento: "INCÔMODO" = "INCOMÔDO"
       continue;
     }
     const s = String(b || '').trim();
@@ -13431,6 +13431,19 @@ function _iaFormalizacaoTxt(owner, lead, msgs, bancoDaConversa, op) {
 // Monta e pede a sugestão. Devolve { mensagens, itens, model } — nunca envia nada.
 // 🎓 opts.conversa: TREINO — conversa de mentira (IA ▸ Treinar); não lê o banco, não usa cache, não é "número de teste"
 const _iaSugVoo = new Map(); // (v464) ponto da conversa → a sugestão que está sendo pensada agora
+// 🙅 (v499) O LEAD DISSE QUE NÃO É A PESSOA. Ela (15/12): "Quando o lead disser que não é a pessoa (ex.: "Não sou
+// Solange", "número errado", "não conheço"), a sugestão deve ser a minha resposta pronta do bot Incômodo". No histórico
+// dela (6 meses): "não sou <nome do contato>" 20 de 20 com o bot; "número errado"/"engano" 6 de 6; "não conheço essa
+// pessoa" 3 de 4 (a outra foi um pedido de desculpas). "Não sou celetista/correntista" NÃO entra (5 de 8 só): fica com a IA.
+function _iaNaoEhAPessoa(texto, nomeLead) {
+  const t = _vendasNorm(texto).replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 200) return '';
+  const nome = _vendasNorm(String(nomeLead || '').trim().split(/\s+/)[0]).replace(/[^a-z]/g, '');
+  if (nome.length >= 3 && new RegExp('(^| )nao sou (o |a )?' + nome + '( |$)').test(t)) return 'não sou ' + nome;
+  if (/(^| )(numero errado|pessoa errada|foi engano|e engano|por engano|numero trocado)( |$)/.test(t)) return 'número errado';
+  if (/(^| )nao conheco (essa|esse|nenhum|nenhuma|ninguem|ela|ele|a pessoa|o senhor|a senhora)( |$)/.test(t) || /ninguem com esse nome/.test(t)) return 'não conhece';
+  return '';
+}
 async function _iaSugere(owner, phone, forcar, opts) {
   const treino = !!(opts && Array.isArray(opts.conversa));
   if (!treino && _iaEhTeste(phone, owner)) return { mensagens: [], itens: [], motivo: 'número de teste — a IA não sugere nem aprende aqui', definitivo: true };
@@ -13682,6 +13695,9 @@ async function _iaSugere(owner, phone, forcar, opts) {
   // no mesmo contexto, a resposta é a dela — sem perguntar ao modelo (ela: "acabei de mostrar como se
   // faz e ele vem com resposta rápida em vez do bot que eu corrigi"). Rápido e previsível.
   const regra = _iaRegraEnsinada(_exConv, textoLead || '', ctxAtual);
+  // 🙅 (v499) não é a pessoa → o bot dela do "Desculpe o incômodo" (pelo nome ou pelo texto do bot)
+  const _errado = doLead.length && doLead.every(m => !m.type || m.type === 'text') ? _iaNaoEhAPessoa(textoLead, lead && lead.name) : '';
+  const _botErr = _errado ? (bots.find(x => _vendasNorm(x.nome) === 'incomodo') || bots.find(x => ((fixos && fixos.donos) || []).some(d => d.dono && d.dono.bot === x.id && /^desculpe o inc[oô]modo/.test(d.fixo)))) || null : null;
   // 👋 (v441) despedida/agradecimento do lead: só UMA frase curta retribuindo
   const _minhaUlt = (() => { for (let i = msgs.length - doLead.length - 1; i >= 0; i--) if (msgs[i].direction === 'outbound') return String(msgs[i].content || ''); return ''; })();
   const _fim = doLead.every(m => !m.type || m.type === 'text') ? _iaEncerramento(textoLead, _minhaUlt) : null;
@@ -13696,6 +13712,10 @@ async function _iaSugere(owner, phone, forcar, opts) {
     const linhas = agora.map(x => { const o = _iaItemTorto(x); return o ? o : x.replace(/\{nome\}/g, primeiro || '{nome}'); });
     texto = JSON.stringify({ assunto: 'regra ensinada', porque: 'Regra que você ensinou no treino' + (regra.em ? ' em ' + String(regra.em).split('-').reverse().join('/') : '') + ': ' + (regra.motivo || 'mesma fala do lead, mesma resposta') + (depois.length ? ' — Depois, quando for a hora: ' + depois.join(' · ') : ''), mensagens: linhas });
     model = 'regra-ensinada';
+  } else if (_errado && _botErr) {
+    // 🙅 (v499) direto, sem IA (não conta no teto do dia); nada é enviado sem o clique dela
+    texto = JSON.stringify({ assunto: 'não é a pessoa', porque: 'O lead disse que não é a pessoa (' + _errado + '). Nesses casos você manda o bot ' + _botErr.nome + '.', mensagens: [{ bot: _botErr.nome }] });
+    model = 'contato-errado';
   } else if (_fmt.tipo === 'item' && _fmt.forte && _fmtObj && !_fim && !treino) {
     // 🧩 (v497) 4 ou 5 das 5 respostas mais parecidas com o mesmo item: a sugestão sai direto do histórico (sem IA)
     const it = _fmtObj.tipo === 'bot' ? { bot: _fmtObj.nome } : { rapida: '/' + _fmtObj.atalho };
@@ -13724,7 +13744,8 @@ async function _iaSugere(owner, phone, forcar, opts) {
     // texto pronto sem momento: não entra
   }
   // 🧩 (v497) o formato do histórico manda: o item dela entra (no lugar de texto que o substitua); onde ela escreve, texto
-  if (model !== 'regra-ensinada' && !_fim) {
+  if (model === 'contato-errado' && _botErr) { itensOk.length = 0; itensOk.push({ tipo: 'bot', id: _botErr.id, nome: _botErr.nome }); } // 🙅 (v499)
+  else if (model !== 'regra-ensinada' && !_fim) {
     if (_fmt.tipo === 'item' && _fmtObj) {
       const mesmo = x => _fmtObj.tipo === 'bot' ? (x.tipo === 'bot' && x.id === _fmtObj.id) : (x.tipo === 'rapida' && x.atalho === _fmtObj.atalho);
       if (!itensOk.some(mesmo)) {
@@ -13816,6 +13837,7 @@ async function _iaSugere(owner, phone, forcar, opts) {
     fora_da_conversa: _foraDaConversa, // (v440) mensagens tiradas por trazer data/valor de fora desta conversa
     estado_inventado: _inventadas, enrolacao_cortada: _enroladas, // (v442) tiradas por afirmar o que só ela vê no banco · frases de enchimento cortadas
     quase_repetidas: _quaseRep, despedida: !!_fim, // (v441) tiradas por repetir o que ela acabou de dizer · o lead só se despediu
+    contato_errado: _errado || '', // 🙅 (v499)
     formato: _fmt.tipo ? { tipo: _fmt.tipo, item: _fmtNome || '', de: _fmt.de, n: _fmt.n, direto: model === 'historico' } : null, // 🧩 (v497)
     momentos: itensSemRep.filter(it => it.tipo !== 'texto').map(it => ({ tipo: it.tipo, nome: it.tipo === 'rapida' ? '/' + it.atalho : it.nome, momento: it.tipo === 'rapida' ? _momento(String(quando.rapidas[it.atalho] || '').trim(), usos.rapidas[it.atalho]) : _momento(String(quando.bots[it.id] || '').trim(), usos.bots[it.id]) })),
     convenio: formInfo.convenio || '', convenio_fonte: formInfo.fonte || '', fichas_usadas: formInfo.fichas || 0, antes_do_aceite: _antesDoAceite, banco_do_aceite: _bancoDoAceite,
@@ -18477,4 +18499,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasAceites, _vendasAceiteDecide, _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _iaNaoEhAPessoa, _vendasAceites, _vendasAceiteDecide, _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
