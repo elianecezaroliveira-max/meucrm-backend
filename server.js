@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 501;
+const SERVER_VER = 502;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -785,6 +785,13 @@ app.get('/acorda', (req, res) => {
   req.on('close', () => { if (!feito) { feito = true; clearTimeout(t); const l = _acordaFila.get(dono); if (l) { const i = l.indexOf(acordou); if (i >= 0) l.splice(i, 1); } } });
 });
 
+// 📱 (v502) medidas da tela do celular quando o teclado abre (a tela manda no máximo uma vez a cada 5 min) — só vão para
+// o log, para conferir o que o iPhone informa (ela, 16/12: "clico no teclado e não aparece o que eu estou digitando")
+app.post('/diag/tela', (req, res) => {
+  if (!_exigeLogin(req, res)) return;
+  try { const o = req.body && typeof req.body === 'object' ? req.body : {}; const limpo = {}; for (const k of Object.keys(o).slice(0, 30)) { const v = o[k]; if (typeof v === 'number' || typeof v === 'boolean') limpo[k] = v; else limpo[k] = String(v).slice(0, 40); } console.log('📱 DIAG TELA: ' + JSON.stringify(limpo)); } catch (_) {}
+  res.json({ ok: true });
+});
 app.get('/versao', async (req, res) => {
   res.set('X-Chave-Banco', CHAVE_BANCO); // 🔐 (v496)
   let presCount = 0, presKeys = [];
