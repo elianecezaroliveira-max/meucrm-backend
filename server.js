@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 503;
+const SERVER_VER = 504;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -8363,7 +8363,23 @@ async function _vendasVoltou(owner, phone) {
   return (data || []).length ? volta : null;
 }
 setInterval(() => { _soMaestro(_vendasVigia)().catch(e => console.error('Vendas (vigia):', e.message)); }, Math.max(1000, Number(process.env.VENDAS_VIGIA_MS || 30 * 60000)));
-{ const _tRev = setTimeout(() => { _soMaestro(_vendasRevisa)().catch(e => console.error('Vendas (revisão):', e.message)); }, Math.max(1000, Number(process.env.VENDAS_REVISA_MS || 90000))); if (_tRev.unref) _tRev.unref(); } // 🧭 (v503)
+// 🧭 (v504) Ela (18/12): "As regras de 16/12 não estão funcionando… Marizete segue em aceite… Jhosef segue em pagamento".
+// As regras novas estavam certas (as duas frases foram escritas ANTES do DEPLOY de 16/12, então só a revisão moveria os
+// dois), mas a revisão rodava UMA vez, 90 s depois de o servidor subir, e só no servidor que já fosse o "maestro" dos
+// trabalhos de fundo. No DEPLOY o servidor velho ainda segura o maestro por alguns instantes: o novo olhou, não era o
+// maestro, e a revisão nunca rodou (nem uma linha no log). Agora ela tenta de novo a cada minuto até rodar no maestro.
+let _vendasRevisou = false, _vendasRevisaTentativas = 0;
+{
+  const _tRev = setInterval(async () => {
+    if (_vendasRevisou || ++_vendasRevisaTentativas > 60) { clearInterval(_tRev); return; }
+    try {
+      if (!(await _euSouMaestro())) return; // ainda não é o maestro: tenta no próximo minuto
+      _vendasRevisou = true; clearInterval(_tRev);
+      await _gastoCtx.run({ rota: 'fundo:_vendasRevisa' }, () => _vendasRevisa());
+    } catch (e) { _vendasRevisou = false; console.error('Vendas (revisão):', e.message); }
+  }, Math.max(200, Number(process.env.VENDAS_REVISA_MS || 60000)));
+  if (_tRev.unref) _tRev.unref();
+}
 // ✨ a sugestão da IA em "Documentos": só o próximo passo DESTA etapa
 async function _vendasIaTxt(owner, phone, lead, atalhos, bots, msgs) {
   if (!_vendasDona(owner) || !lead || !lead.stage_id) return '';
