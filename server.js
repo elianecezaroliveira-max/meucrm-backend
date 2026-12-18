@@ -726,7 +726,7 @@ app.get('/auth-handoff/:nonce', (req, res) => {
   res.json({ pronto: true, access_token: v.access_token, refresh_token: v.refresh_token });
 });
 // Diagnóstico: qual versão do servidor está NO AR (confere se o Railway publicou)
-const SERVER_VER = 504;
+const SERVER_VER = 505;
 // 👤 (v418) Lead NOVO entra só com o PRIMEIRO NOME: o nome do WhatsApp costuma vir "Giovanni Monteiro Pena 🔥"
 // ou "🙏 Maria" (foi como a pessoa se cadastrou). Ela: "quero que fique apenas o primeiro nome". Tira figurinhas
 // e símbolos, pula títulos (Dr., Sra.) e fica com a primeira palavra que tem letra; sem nada, cai no telefone.
@@ -1675,7 +1675,7 @@ app.post("/webhook", async (req, res) => {
         // ⚡ (v455) a sugestão da IA começa a ser pensada JÁ (fica pronta para quando ela abrir a conversa)
         if (!msgErr && !_botCuidou && type !== 'reaction') _iaPreAquece(ownerEmail, from);
         if (!msgErr && type !== 'reaction') _vendasVoltou(ownerEmail, from).catch(e => console.error('Vendas (voltou):', e.message)); // 🧭 (v496) saiu de "Sem resposta"
-        if (!msgErr && type === 'text' && content) _vendasClienteConfirmou(ownerEmail, from, content).catch(e => console.error('Vendas (aceite do cliente):', e.message)); // 🧭 (v503)
+        if (!msgErr && type === 'text' && content) _vendasClienteFala(ownerEmail, from, content).catch(e => console.error('Vendas (aceite do cliente):', e.message)); // 🧭 (v503)
         // IA: regra de "contato errado" primeiro; se não tratou, tenta o FAQ
         if (['text','button','interactive'].includes(type) && content) {
           try {
@@ -3243,7 +3243,7 @@ app.post('/pc/espelho', async (req, res) => {
     // últimos 30 min (uma conversa antiga lida agora pelo assistente não move ninguém)
     if (novas.length && _vendasDona(owner) && !_ehFonePcInterno(phone)) {
       const _rec = novas.filter(m => Date.now() - new Date(m.ts).getTime() < 30 * 60000).sort((x, y) => String(x.ts).localeCompare(String(y.ts)));
-      if (_rec.length) (async () => { for (const m of _rec) { try { if (m.direction === 'outbound') await _vendasTexto(owner, phone, m.content); else await _vendasClienteConfirmou(owner, phone, m.content); } catch (e) { console.error('Vendas (PC):', e.message); } } })();
+      if (_rec.length) (async () => { for (const m of _rec) { try { if (m.direction === 'outbound') await _vendasTexto(owner, phone, m.content); else await _vendasClienteFala(owner, phone, m.content); } catch (e) { console.error('Vendas (PC):', e.message); } } })();
     }
     // (v471) respondi pelo WhatsApp do PC (a última mensagem da tela é MINHA e acabou de entrar) = conversa lida no FILAZ
     try {
@@ -8030,6 +8030,25 @@ async function _vendasConfirmacao(owner, phone, txt, quando) {
   if (!todos) return { moveu: false, motivo: 'falta confirmar o aceite de outro banco' };
   return _vendasEntra(owner, c.phone, 'aguardando_saldo', { via: 'aceite confirmado (ORIENTAÇÕES já mandadas)' });
 }
+// 🧭 (v505) O CLIENTE DESISTIU. Ela (18/12): "se depois da simulação ou do saldo o cliente disser que não quer, que não
+// compensa ou que o valor não dá (ex.: "não compensa", "não quero", "valor aí não dá para mim"), mova o lead para
+// Cancelado" (caso Hilda). Nas conversas dela (60 dias): 16 leads recusaram assim depois da simulação/saldo; só em 1 o
+// negócio seguiu. Não conta: condição ("senão vou desistir", "se permanecer…"), recusa de UMA parte ("esse banco Pine não
+// tenho interesse", "não quero mexer no contrato do Inter", "o da Caixa não vale a pena") e "muito pouco" sozinho.
+const _VENDAS_DESISTE_RE = /(nao compensa|compensa nao|nao vale a pena|nao vale apena|vale a pena nao|nao (da|serve) (pra|para) mim|valor (ai |esse |assim )?nao (da|serve)|pouquissimo|nao quero mais|nao vou querer|nao tenho (mais )?interesse|desisti\b|desistir da|nao vou fazer|nao quero fazer|vou deixar (pra|para) (la|depois|outra))/;
+const _VENDAS_DESISTE_FIM = /nao (vou )?quero( mais)?( nao)?( obrigad[oa])?$/;
+const _VENDAS_DESISTE_NAO = /(\bse\b|senao|esse banco|desse banco|contrato d[oa]|parcela d[oa]|nao quero mexer|o d[oa] (caixa|inter|pan|bb|santander|itau|bradesco))/;
+const _vendasDesistiu = txt => { const s = String(txt || ''); if (!s || s.length > 300) return false; const t = _vendasNorm(s).replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); return !!t && (_VENDAS_DESISTE_RE.test(t) || _VENDAS_DESISTE_FIM.test(t)) && !_VENDAS_DESISTE_NAO.test(t); };
+// o que o CLIENTE escreveu (texto): desistiu → Cancelado; fez o aceite → confere a regra do aceite confirmado
+async function _vendasClienteFala(owner, phone, txt) {
+  if (!_vendasDona(owner) || !supabase) return null;
+  if (_vendasDesistiu(txt)) {
+    const r = await _vendasEntra(owner, phone, 'cancelado', { via: 'cliente desistiu', soDentro: true, motivo: 'cliente desistiu' });
+    if (r && r.moveu) await _vendasTiraDigitar(owner, r.phone);
+    return r;
+  }
+  return _vendasClienteConfirmou(owner, phone, txt);
+}
 // o cliente escreveu que fez o aceite ("Fiz", "Realizei o aceite"): só a mensagem curta com essas palavras chega a consultar o contato
 async function _vendasClienteConfirmou(owner, phone, txt) {
   if (!_vendasDona(owner) || !supabase || !_vendasEhConfirmacaoCliente(txt)) return null;
@@ -8056,7 +8075,7 @@ async function _vendasRevisa(owner) {
   if (!_vendasDona(owner) || !supabase) return { vistos: 0, saldo: 0, cancelado: 0 };
   const m = await _vendasGarante(owner);
   const ids = Object.keys(m.porId).filter(id => m.porId[id] !== 'cancelado');
-  const r = { vistos: 0, saldo: 0, cancelado: 0 };
+  const r = { vistos: 0, saldo: 0, cancelado: 0, desistiu: 0 };
   if (!ids.length) return r;
   const { data: cs, error } = await supabase.from('contacts').select('phone, stage_id').eq('owner', owner).in('stage_id', ids);
   if (error) throw new Error(error.message);
@@ -8077,11 +8096,12 @@ async function _vendasRevisa(owner) {
         if (k === 'cancelado' && ch !== 'finalizado' && ch !== 'cancelado') { e = await _vendasEntra(owner, c.phone, 'cancelado', { via: 'revisão (v503)', soDentro: true }); if (e && e.moveu) { r.cancelado++; await _vendasTiraDigitar(owner, c.phone); } }
         else if (k === 'aguardando_saldo' && ch === 'aceite') { e = await _vendasEntra(owner, c.phone, 'aguardando_saldo', { via: 'revisão (v503)' }); if (e && e.moveu) r.saldo++; }
         else if (ch === 'aceite' && !k && _vendasEhConfirmacao(x.content)) { e = await _vendasConfirmacao(owner, c.phone, x.content, quando); if (e && e.moveu) r.saldo++; }
-      } else if (ch === 'aceite' && _vendasEhConfirmacaoCliente(x.content)) { e = await _vendasConfirmacao(owner, c.phone, x.content, quando); if (e && e.moveu) r.saldo++; }
+      } else if (x.type === 'text' && ch !== 'finalizado' && ch !== 'cancelado' && _vendasDesistiu(x.content)) { e = await _vendasEntra(owner, c.phone, 'cancelado', { via: 'revisão: cliente desistiu', soDentro: true, motivo: 'cliente desistiu' }); if (e && e.moveu) { r.desistiu++; await _vendasTiraDigitar(owner, c.phone); } } // 🧭 (v505)
+      else if (ch === 'aceite' && _vendasEhConfirmacaoCliente(x.content)) { e = await _vendasConfirmacao(owner, c.phone, x.content, quando); if (e && e.moveu) r.saldo++; }
       if (e && e.moveu) ch = e.chave;
     }
   }
-  console.log('🧭 Vendas (revisão v503): ' + r.vistos + ' lead(s) olhado(s) — ' + r.saldo + ' → Aguardando saldo, ' + r.cancelado + ' → Cancelado');
+  console.log('🧭 Vendas (revisão): ' + r.vistos + ' lead(s) olhado(s) — ' + r.saldo + ' → Aguardando saldo, ' + r.cancelado + ' → Cancelado (proposta cancelada), ' + r.desistiu + ' → Cancelado (cliente desistiu)');
   return r;
 }
 // 🏦 (v496) Ela (14/12): "Na sugestão da IA, inclua a etapa do pipeline do lead e, a partir do aceite, o banco tirado do
@@ -8201,7 +8221,7 @@ async function _vendasEntra(owner, phone, chave, info) {
   if (!c) return { moveu: false, motivo: 'sem lead' };
   const onde = m.porId[c.stage_id] || '';
   // 🧭 (v496) desistência (/disposição, INCOMÔDO) só conta para quem já está em Vendas
-  if (info && info.soDentro && (!onde || onde === 'finalizado')) return { moveu: false, motivo: 'fora de Vendas', phone: c.phone, stage_id: c.stage_id, chave: onde };
+  if (info && info.soDentro && (!onde || onde === 'finalizado' || (chave === 'cancelado' && onde === 'cancelado'))) return { moveu: false, motivo: onde === 'cancelado' ? 'já está em Cancelado' : 'fora de Vendas', phone: c.phone, stage_id: c.stage_id, chave: onde };
   // só para a FRENTE: já está nesta etapa ou adiante → fica (ex.: o 2º aceite do Paraná, depois do saldo, não volta o
   // lead para "Aceite enviado"; mandar a lista de novo não puxa para Documentos). De "Sem resposta" pode ir para qualquer uma.
   // 🏦🏦 (v498) exceção: link de proposta de banco novo ou redigitado VOLTA o lead para "Aceite enviado" (de qualquer etapa)
@@ -8216,7 +8236,7 @@ async function _vendasEntra(owner, phone, chave, info) {
     if (!onde) { a.de = c.stage_id || null; a.em = Date.now(); } // veio do disparo (ou de "sem etapa")
     else if (!a.em) a.em = Date.now();
     if (info && info.lista) { a.lista = info.lista; a.listaEm = Date.now(); a.via = String(info.via || '').slice(0, 60); }
-    if (!fica) { a.etapa = chave; a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; } // 🧭 (v496) quando entrou NESTA etapa
+    if (!fica) { a.etapa = chave; a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; if (chave === 'cancelado') a.motivoCancel = (info && info.motivo) || 'proposta cancelada'; else delete a.motivoCancel; } // 🧭 (v496) quando entrou NESTA etapa
     if (info && info.volta && fica) { a.etapa = chave; a.etapaEm = Date.now(); delete a.antesSR; delete a.avisoSaldo; } // 🏦🏦 (v498) já estava em Aceite: o prazo recomeça
     if (info && Array.isArray(info.bancos)) { // 🏦🏦 (v498) todos os bancos; o atual é o do aceite mais recente
       a.bancos = info.bancos;
@@ -18692,7 +18712,7 @@ app.post('/evolution-webhook', async (req, res) => {
           try { _botCuidouQr = !!(await handleBotReply(phone, content, ownerEmail)); } catch(be) { console.error('Bot reply error:', be.message); }
         }
         if (!fromMe && type !== 'reaction') _vendasVoltou(ownerEmail, phone).catch(e => console.error('Vendas (voltou):', e.message)); // 🧭 (v496)
-        if (!fromMe && type === 'text' && content) _vendasClienteConfirmou(ownerEmail, phone, content).catch(e => console.error('Vendas (aceite do cliente):', e.message)); // 🧭 (v503)
+        if (!fromMe && type === 'text' && content) _vendasClienteFala(ownerEmail, phone, content).catch(e => console.error('Vendas (aceite do cliente):', e.message)); // 🧭 (v503)
         if (!fromMe && !_botCuidouQr) _iaPreAquece(ownerEmail, phone); // ⚡ (v455) sugestão pronta antes de ela abrir a conversa
         if (!fromMe) {
           const n8nUrl = _cfg('n8n_webhook_url', ownerEmail); // n8n da DONA desta conta
@@ -18721,4 +18741,4 @@ app.post('/evolution-webhook', async (req, res) => {
 app.listen(PORT, () => console.log(`MeuCRM na porta ${PORT}`));
 // Gancho SÓ para as bancadas de teste (testes/): deixa injetar um WhatsApp QR de
 // mentira. Em produção a variável não existe e nada é exposto.
-if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasRevisa, _vendasConfirmacao, _vendasClienteConfirmou, _vendasTiraDigitar, _iaPerguntaNome, _iaGastoSoma, _iaGastoLe, _iaGastoResumo, _iaGastoCusto, _iaNaoEhAPessoa, _vendasAceites, _vendasAceiteDecide, _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
+if (process.env.VETRA_BANCADA === '1') module.exports._bancada = { _vendasDesistiu, _vendasClienteFala, _vendasRevisa, _vendasConfirmacao, _vendasClienteConfirmou, _vendasTiraDigitar, _iaPerguntaNome, _iaGastoSoma, _iaGastoLe, _iaGastoResumo, _iaGastoCusto, _iaNaoEhAPessoa, _vendasAceites, _vendasAceiteDecide, _iaFormatoDoHistorico, loadSettings, _settingsTem: k => Object.prototype.hasOwnProperty.call(_settings, k), _iaSugCache, _vendasBancoDoLink, _vendasVigia, _vendasVoltou, _vendasDoTexto, _tipoChaveBanco, _iaTetoUsadas, _iaPlacarLe, _iaGuiaSecoes, _iaGuiaParaPedido, _iaGuiaQuando, _iaUmEmoji, _iaNuncaDoGuia, _iaSaudInfo, IA_GUIA_PADRAO, _vendasGarante, _vendasEntra, _vendasGatilho, _vendasMapa, _vendasLe, _criaTarefaDoBot, _dripDentroDaJanela, _waLigacaoEvento, _bloqueados, _retomaUma, _responsaveis, _sheetsBackup, _previaMidia, _iaBancoDaConversa, _iaBancosAtuais, _iaExemplosPorAssunto, _waPresence, _waUltimaMsgIn, _previaMinhaReacao, _trechoReacao, _qrMarcaLidaNoCelular, _qrChaves, _waEfemero, _waEfemeroAnota, _iaMemoria, _iaMemCache, _waSocks, _waState, _embrulhaEnvio, sendBotMsg, _iaExtraiMensagens, _iaAnonima, _iaExemplosParecidos, _previaEnviada, _iaVarreRespostas, _pcLimpaGrupos, _iaTemLink, _iaSemLinks, _iaMascaraLinksNaMemoria, _iaReaprendeBots, _iaCurtaDela, _iaPoeCurtaPrimeiro, _iaTamanhoTxt, _iaComSaudacao, _iaPontoAbre, _iaPlacarResumo, _iaGuardaExemplo, handleBotReply, _euSouMaestro, _soMaestro, _jaGravada, _carimbos, _agTick, _acoesTick, _maestroReset: () => { _maestroChecado = 0; }, _maestroSolta, _dimsDaImagem, _midiaDims, _dripHist, _dripRitmoReal, _dripTick, _recordBotFail, _vigiaFalha, startBot, _numFora, _numPausados, _numPausadosSalva, _falhaDoLead, _iaNovidadeGeral, _iaMascaraExemplo, _iaFatos, _iaEncerramento, _pcFila, _pcVisto, _pcFoneInterno, _ehInstPC, _iaEstadoAfirmado, _iaSemEnrolacao, _iaSemPontoFinal, _iaPreAquece, _iaPre, _iaPreFila, _iaSugCache, _iaMascaraDocsNaMemoria, _dripMinMax, _dripForaNaRegra, _dripBotsDaEtapa, _dripBotsCache,_sheetsBackup, _backupDiarioTick, _backupMonta, _paradaGeral, _botAtivoCache, _silencioAgora, _dripSilenciada, processNode, _botCliqueTardio, _iaLimpaLeitura, _esqueceWamids: () => _fonePorWamid.clear(), _supabase: supabase, _convMudancasDesde, _maestroEstado: () => ({ sou: _souMaestro, encerrando: _encerrando }), _EU, _gastoResumo, _gastoSalva, _gastoCarrega, _gastoForca: (n) => { _gasto.forcado = n || null; }, _iaSugere, _iaNovidades, _iaExtraiNovidades, _iaEsgotados, _iaLentos, _primeiroNome, _iaCota429, _iaViradaDoDia, _iaEncurtaParaGroq, _iaCotaResumo, _iaMascara, _iaResumoCache, _gastoZera: () => { _gasto.bytes = 0; _gasto.dias = {}; _gasto.rotas = {}; _gasto.pend = { bytes: 0, dias: {}, rotas: {} }; } };
